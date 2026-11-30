@@ -688,6 +688,19 @@ node stops running."
           (sleep-for 0.2)))
       t)))
 
+(defun iit-wait-until (description predicate &optional timeout)
+  "Call PREDICATE until it returns non-nil and return that value.
+Fails the test after TIMEOUT seconds (default `iit-log-timeout'), saying that
+it timed out waiting for DESCRIPTION."
+  (let ((timeout (or timeout iit-log-timeout)))
+    (cl-loop with deadline = (+ (float-time) timeout)
+             for value = (funcall predicate)
+             until value
+             when (> (float-time) deadline)
+             do (ert-fail (format "Timed out after %ss waiting for %s" timeout description))
+             do (sleep-for 1)
+             finally return value)))
+
 ;;;; HTTP API
 
 (defvar iit-curl-program "curl"
