@@ -650,11 +650,26 @@ over, it logs `iit-ready-regexp' again."
 (defun iit--last-lines (string n)
   (string-join (last (split-string string "\n" t) n) "\n"))
 
+(defun iit--node-exit-status (node)
+  "Return how the container of NODE exited, or nil if it is still running.
+A crash of Icinga 2 shows up as exit code 128 + signal, e.g. 139 for SIGSEGV."
+  (pcase-let ((`(,status ,out ,_)
+               (iit--podman-run (list "inspect" "-f" "{{.State.Running}} {{.State.ExitCode}}"
+                                      (iit-node-container node)))))
+    (pcase (and (eql status 0) (split-string out))
+      (`("false" ,code)
+       (let ((code (string-to-number code)))
+         (if (> code 128)
+             (format "exited with code %d (signal %d)" code (- code 128))
+           (format "exited with code %d" code)))))))
+
 (defun iit--node-diagnostics (node)
   "Return recent log output of NODE for failure messages."
   (pcase-let ((`(,_ ,out ,err)
-               (iit--podman-run (list "logs" "--tail" "30" (iit-node-container node)))))
-    (format "Last lines of icinga2.log:\n%s\n\nLast lines of podman logs:\n%s"
+               (iit--podman-run (list "logs" "--tail" "30" (iit-node-container node))))
+              (exit-status (iit--node-exit-status node)))
+    (format "%sLast lines of icinga2.log:\n%s\n\nLast lines of podman logs:\n%s"
+            (if exit-status (format "Container %s.\n\n" exit-status) "")
             (iit--last-lines (iit-node-log node t) 30)
             (string-trim (concat out "\n" err)))))
 
