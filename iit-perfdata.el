@@ -15,6 +15,104 @@
 
 ;;;; Helpers
 
+;;;;; VictoriaMetrics
+
+;; VictoriaMetrics serves as the backend for writers that would otherwise need a separate service
+;; each: it accepts the Graphite plaintext and the OpenTSDB telnet protocol, and returns what it
+;; received through its HTTP API.
+
+(defconst victoriametrics-image "docker.io/victoriametrics/victoria-metrics:v1.157.0"
+  "The VictoriaMetrics image used as perfdata backend.")
+
+(defconst victoriametrics-http-port 8428)
+
+(defun victoriametrics-service ()
+  "Return the spec of a VictoriaMetrics service for `iit-with-cluster'.
+It listens for Graphite on port 2003 and for OpenTSDB on port 4242."
+  `(victoriametrics :image ,victoriametrics-image
+                    :args ("-graphiteListenAddr=:2003"
+                           "-opentsdbListenAddr=:4242")
+                    :ports (,victoriametrics-http-port)
+                    :ready (http ,victoriametrics-http-port "/health")))
+
+(defun victoriametrics--series-key (metric)
+  "Return a string identifying the series with the labels METRIC.
+It has the form NAME{LABEL=VALUE,...} with the labels sorted by name."
+  (let ((name (alist-get '__name__ metric))
+        (labels (sort (cl-loop for (label . value) in metric
+                               unless (eq label '__name__)
+                               collect (format "%s=%s" label value))
+                      #'string<)))
+    (if labels
+        (format "%s{%s}" name (string-join labels ","))
+      name)))
+
+(defun victoriametrics-parse-export (export)
+  "Parse the response of /api/v1/export into a list of (SERIES VALUE SECONDS).
+EXPORT has one JSON object per line and series, see
+`victoriametrics--series-key' for SERIES."
+  (cl-loop for line in (split-string export "\n" t)
+           for series = (json-parse-string line :object-type 'alist :array-type 'list)
+           for key = (victoriametrics--series-key (alist-get 'metric series))
+           nconc (cl-loop for value in (alist-get 'values series)
+                          for ms in (alist-get 'timestamps series)
+                          collect (list key (float value) (/ ms 1000)))))
+
+(defun victoriametrics-samples ()
+  "Return all samples VictoriaMetrics has received.
+See `victoriametrics-parse-export' for the format."
+  (let ((address (iit-service-address 'victoriametrics victoriametrics-http-port)))
+    ;; Make recently received samples visible to queries.
+    (iit-http-request-string 'GET (format "http://%s/internal/force_flush" address))
+    (victoriametrics-parse-export
+     (iit-http-request-string 'GET (format "http://%s/api/v1/export?match[]=%s" address
+                                           (url-hexify-string "{__name__=~\".+\"}"))))))
+
+(defun expect-perfdata-samples (expected timestamp)
+  "Wait until VictoriaMetrics has received the samples EXPECTED and check them.
+EXPECTED is a list of (SERIES VALUE), see `victoriametrics-parse-export', where
+a VALUE of nil matches any value.  Every series must have exactly one sample at
+TIMESTAMP, and there must be no other series."
+  (let ((series (mapcar #'car expected)))
+    (iit-wait-until
+     "the perfdata to arrive in VictoriaMetrics"
+     (lambda ()
+       (let ((received (mapcar #'car (victoriametrics-samples))))
+         (cl-every (lambda (s) (member s received)) series))))
+    (cl-flet ((normalize (samples)
+                (sort samples (lambda (a b) (string< (car a) (car b))))))
+      (should (equal (normalize
+                      (mapcar (pcase-lambda (`(,series ,value ,seconds))
+                                (list series
+                                      (if (cadr (assoc series expected)) value 'any)
+                                      seconds))
+                              (victoriametrics-samples)))
+                     (normalize
+                      (mapcar (pcase-lambda (`(,series ,value))
+                                (list series (if value (float value) 'any) timestamp))
+                              expected)))))))
+
+;;;;; Check results
+
+(defun perfdata-process-check-result (node type obj timestamp)
+  "Submit a WARNING check result of for OBJ of TYPE at TIMESTAMP to NODE.
+Its perfdata has a value with all thresholds, and one with none and a label
+that needs escaping."
+  (let ((response (iit-api-request
+                   'POST node "v1/actions/process-check-result"
+                   `((type . ,(symbol-name type))
+                     (,(intern (downcase (symbol-name type))) . ,obj)
+                     (exit_status . 1)
+                     (plugin_output . "WARNING - load is high")
+                     (performance_data . ["load=1.5;2;3;0;10" "'rta time'=0.5"])
+                     (execution_start . ,timestamp)
+                     (execution_end . ,timestamp)))))
+    (should (equal (mapcar (lambda (result) (alist-get 'code result))
+                           (alist-get 'results response))
+                   '(200)))))
+
+;;;;; OTLPMetricsWriter
+
 (defun otlp-writer-name (i)
   "Return the name of the I-th OTLPMetricsWriter of `otlp-writers-config'."
   (format "otlp-%d" i))
@@ -107,6 +205,107 @@ afterwards, so that each writer runs on one of the masters."
           (wait-activated 'master-2)
           (check-connected-during-activation 'master-2 "master-1")
           (check-authority))))))
+
+(ert-deftest graphite-writer-basic ()
+  "Test that GraphiteWriter sends perfdata and metadata of check results."
+  :tags '(:perfdata)
+  (let ((timestamp (truncate (float-time))))
+    (iit-with-cluster ((master-1 :files (("conf.d/graphite.conf"
+                                          (object GraphiteWriter "graphite"
+                                                  (host "victoriametrics")
+                                                  (port 2003)
+                                                  (enable_send_thresholds t)
+                                                  (enable_send_metadata t)))
+                                         ("conf.d/perfdata-objects.conf"
+                                          (object Host "web.example.com"
+                                                  (check_command "dummy")
+                                                  (enable_active_checks nil))
+                                          (object Service "s1"
+                                                  (host_name "web.example.com")
+                                                  (check_command "dummy")
+                                                  (enable_active_checks nil)
+                                                  (max_check_attempts 1)))))
+                       :services (,(victoriametrics-service)))
+      (iit-expect-log 'master-1 (regexp-quote "'graphite' resumed."))
+      (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
+      ;; Dots in the host name are replaced, as they separate the levels of the metric name.
+      (let ((prefix "icinga2.web_example_com.services.s1.dummy"))
+        (expect-perfdata-samples
+         (mapcar (pcase-lambda (`(,name ,value)) (list (concat prefix "." name) value))
+                 '(("perfdata.load.value" 1.5)
+                   ("perfdata.load.warn" 2)
+                   ("perfdata.load.crit" 3)
+                   ("perfdata.load.min" 0)
+                   ("perfdata.load.max" 10)
+                   ("perfdata.rta_time.value" 0.5)
+                   ("metadata.state" 1)
+                   ("metadata.current_attempt" 1)
+                   ("metadata.max_check_attempts" 1)
+                   ("metadata.state_type" 1)
+                   ("metadata.reachable" 1)
+                   ("metadata.downtime_depth" 0)
+                   ("metadata.acknowledgement" 0)
+                   ("metadata.latency" nil)
+                   ("metadata.execution_time" nil)))
+         timestamp)))))
+
+(ert-deftest opentsdb-writer-basic ()
+  "Test that OpenTsdbWriter sends perfdata and metadata of check results."
+  :tags '(:perfdata)
+  (let ((timestamp (truncate (float-time))))
+    (iit-with-cluster ((master-1 :files (("conf.d/opentsdb.conf"
+                                          (object OpenTsdbWriter "opentsdb"
+                                                  (host "victoriametrics")
+                                                  (port 4242)))
+                                         ("conf.d/perfdata-objects.conf"
+                                          (object Host "web.example.com"
+                                                  (check_command "dummy")
+                                                  (enable_active_checks nil))
+                                          (object Service "s1"
+                                                  (host_name "web.example.com")
+                                                  (check_command "dummy")
+                                                  (enable_active_checks nil)
+                                                  (max_check_attempts 1)))))
+                       :services (,(victoriametrics-service)))
+      (iit-expect-log 'master-1 (regexp-quote "'opentsdb' resumed."))
+      (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
+      (let ((service-tags "{host=web.example.com}")
+            (check-tags "{host=web.example.com,service=s1,type=service}"))
+        (expect-perfdata-samples
+         (append
+          (mapcar (pcase-lambda (`(,name ,value))
+                    (list (concat "icinga.service.s1." name service-tags) value))
+                  '(("load" 1.5)
+                    ("load_warn" 2)
+                    ("load_crit" 3)
+                    ("load_min" 0)
+                    ("load_max" 10)
+                    ("rta_time" 0.5)
+                    ("state" 1)
+                    ("state_type" 1)
+                    ("reachable" 1)
+                    ("downtime_depth" 0)
+                    ("acknowledgement" 0)))
+          (mapcar (pcase-lambda (`(,name ,value))
+                    (list (concat "icinga.check." name check-tags) value))
+                  '(("current_attempt" 1)
+                    ("max_check_attempts" 1)
+                    ("latency" nil)
+                    ("execution_time" nil))))
+         timestamp)))))
+
+;;;; Self-tests
+
+(ert-deftest victoriametrics-parse-export ()
+  :tags '(:unit)
+  (should (equal (victoriametrics-parse-export "\
+{\"metric\":{\"__name__\":\"a.b\"},\"values\":[1.5,2],\"timestamps\":[1000,2000]}
+{\"metric\":{\"type\":\"service\",\"__name__\":\"c\",\"host\":\"h.example.com\"},\"values\":[3],\"timestamps\":[5000]}
+")
+                 '(("a.b" 1.5 1)
+                   ("a.b" 2.0 2)
+                   ("c{host=h.example.com,type=service}" 3.0 5))))
+  (should (null (victoriametrics-parse-export ""))))
 
 (provide 'iit-perfdata)
 ;;; iit-perfdata.el ends here
