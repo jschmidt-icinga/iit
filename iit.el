@@ -12,7 +12,7 @@
 ;;   ./iit.el                                 build ../icinga2 and run all tests
 ;;   ./iit.el --source ~/icinga2 api-object   only tests matching a regexp
 ;;   ./iit.el --skip-build '(tag :cluster)'   reuse the last built image
-;;   ./iit.el '(tag :unit)'                   tests that don't need podman
+;;   ./iit.el '(tag :self-test)'                   tests that don't need podman
 ;;
 ;; Requires rootless podman.  See iit-lib.el for how clusters are set up.
 ;;
@@ -43,7 +43,7 @@
   --keep         keep the containers of a failed test
   --verbose      log every podman command
   SELECTOR       ERT selector: a regexp matching test names, or a Lisp form
-                 like (tag :unit)"
+                 like (tag :self-test)"
   (let (selector)
     (while args
       (let ((arg (pop args)))

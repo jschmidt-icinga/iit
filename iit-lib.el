@@ -1090,7 +1090,7 @@ node names as symbols."
 ;; Unit tests of this file, which need neither podman nor Icinga 2.  They are tagged :unit.
 
 (ert-deftest iit-config-render-object ()
-  :tags '(:unit)
+  :tags '(:self-test)
   (should (equal (iit-config-render
                   '(object Host "h\"1"
                            (import "generic-host")
@@ -1123,7 +1123,7 @@ node names as symbols."
 ")))
 
 (ert-deftest iit-config-render-statements ()
-  :tags '(:unit)
+  :tags '(:self-test)
   (should (equal (iit-config-render
                   '(include <itl>)
                   '(include "zones.conf")
@@ -1156,7 +1156,7 @@ apply Notification \"mail\" to Host {
   (should-error (iit-config-render '(object Host "h" (vars :unknown)))))
 
 (ert-deftest iit-cluster-spec-parsing ()
-  :tags '(:unit)
+  :tags '(:self-test)
   (let* ((n 2)
          (spec `((master-1 :zone "master")
                  (master-2 :zone "master")
@@ -1182,7 +1182,7 @@ apply Notification \"mail\" to Host {
   (should-error (iit-parse-cluster-spec '((master-1 :log-throttle "Copying")))))
 
 (ert-deftest iit-service-spec-parsing ()
-  :tags '(:unit)
+  :tags '(:self-test)
   (let* ((cluster (iit-parse-cluster-spec
                    '(master-1
                      :services ((db :image "docker.io/library/db:1"
@@ -1208,7 +1208,7 @@ apply Notification \"mail\" to Host {
     (should-error (parse '(master-1 :image "i")))))
 
 (ert-deftest iit-node-config-files ()
-  :tags '(:unit)
+  :tags '(:self-test)
   (let* ((cluster (iit-parse-cluster-spec
                    '((master-1 :zone "master"
                                :features (api debuglog)

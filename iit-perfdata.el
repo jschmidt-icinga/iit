@@ -297,7 +297,7 @@ afterwards, so that each writer runs on one of the masters."
 ;;;; Self-tests
 
 (ert-deftest victoriametrics-parse-export ()
-  :tags '(:unit)
+  :tags '(:self-test)
   (should (equal (victoriametrics-parse-export "\
 {\"metric\":{\"__name__\":\"a.b\"},\"values\":[1.5,2],\"timestamps\":[1000,2000]}
 {\"metric\":{\"type\":\"service\",\"__name__\":\"c\",\"host\":\"h.example.com\"},\"values\":[3],\"timestamps\":[5000]}
