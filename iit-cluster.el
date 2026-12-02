@@ -148,7 +148,7 @@ update first."
 
 ;;;; Cluster tests
 
-(ert-deftest api-object-creation-consistent-delete ()
+(ert-deftest cluster-object-creation-consistent-delete ()
   "Test if object creation through the API properly propagates through the cluster."
   :tags '(:cluster)
   (iit-with-cluster ((master-1 :zone "master")
@@ -232,7 +232,7 @@ update first."
         (check-host-files 'master-1 t)
         (check-host-files 'master-2 t)))))
 
-(ert-deftest api-object-delete-during-reload ()
+(ert-deftest cluster-object-delete-during-reload ()
   "Test that objects deleted on one master while the other one reloads stay deleted.
 
 While a node reloads, its old worker keeps applying config updates from the
@@ -303,7 +303,7 @@ without a config file (\"ghost objects\", case A of Icinga/icinga2#11181)."
         (check-hosts 'master-1)
         (check-hosts 'master-2)))))
 
-(ert-deftest api-object-create-and-delete-during-reload ()
+(ert-deftest cluster-object-create-and-delete-during-reload ()
   "Test that objects created and deleted while a master reloads leave no files behind.
 
 While a node reloads, its old worker keeps applying config updates from the
@@ -389,7 +389,7 @@ service whose host was deleted, the next reload failed validation instead
         (iit-expect-log 'master-2 iit-ready-regexp)
         (check-no-test-objects 'master-2)))))
 
-(ert-deftest api-object-modify-during-reload ()
+(ert-deftest cluster-object-modify-during-reload ()
   "Test that objects created and modified while a master reloads keep the changes.
 
 While a node reloads, its old worker keeps applying config updates from the
@@ -465,7 +465,7 @@ of Icinga/icinga2#11181)."
         (iit-expect-log 'master-2 iit-ready-regexp)
         (check-hosts 'master-2)))))
 
-(ert-deftest config-sync-during-activation ()
+(ert-deftest cluster-config-sync-during-activation ()
   "Test that a master never syncs a partially copied zone config to a satellite.
 
 When a master has validated a zone config it received from the config master,

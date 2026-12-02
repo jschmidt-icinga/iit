@@ -142,7 +142,7 @@ which makes activating all of them take a while."
 
 ;;;; Tests
 
-(ert-deftest otlp-writer-authority-during-activation ()
+(ert-deftest perfdata-otlp-authority-during-activation ()
   "Test that a master doesn't resume HA writers before it has started them.
 
 When a node starts, or its new worker takes over after a reload, it activates
@@ -206,7 +206,7 @@ afterwards, so that each writer runs on one of the masters."
           (check-connected-during-activation 'master-2 "master-1")
           (check-authority))))))
 
-(ert-deftest graphite-writer-basic ()
+(ert-deftest perfdata-graphite-basic ()
   "Test that GraphiteWriter sends perfdata and metadata of check results."
   :tags '(:perfdata)
   (let ((timestamp (truncate (float-time))))
@@ -249,7 +249,7 @@ afterwards, so that each writer runs on one of the masters."
                    ("metadata.execution_time" nil)))
          timestamp)))))
 
-(ert-deftest opentsdb-writer-basic ()
+(ert-deftest perfdata-opentsdb-basic ()
   "Test that OpenTsdbWriter sends perfdata and metadata of check results."
   :tags '(:perfdata)
   (let ((timestamp (truncate (float-time))))
