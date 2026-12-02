@@ -30,6 +30,10 @@
 ;; The rest of /data, including /var/lib/icinga2/api, lives in the container's anonymous volume.
 ;; It can be accessed with TRAMP through `iit-node-file', or mounted to the host with the :mounts
 ;; node option.
+;;
+;; A cluster can also have services: containers from arbitrary images, such as the backends of
+;; perfdata writers.  They share the network of the nodes, where they are reachable by name, and are
+;; started and ready before the nodes start.  See the :services option of `iit-with-cluster'.
 
 ;;; Code:
 
@@ -314,7 +318,7 @@ See the commentary at the top of this file for why."
 ;;;; Cluster specs
 
 (cl-defstruct (iit-cluster (:constructor iit--make-cluster) (:copier nil))
-  nodes global-zones (start t) dir network)
+  nodes services global-zones (start t) dir network)
 
 (cl-defstruct (iit-node (:constructor iit--make-node) (:copier nil))
   name zone parent port features files mounts log-throttle (log-mark 0) cached-address
@@ -324,7 +328,7 @@ See the commentary at the top of this file for why."
   "The cluster of the innermost `iit-with-cluster'.")
 
 (defconst iit--node-keys '(:zone :parent :port :features :files :mounts :log-throttle))
-(defconst iit--cluster-keys '(:global-zones :start))
+(defconst iit--cluster-keys '(:global-zones :start :services))
 
 (defun iit--parse-node (spec)
   "Parse the node SPEC, either NAME or (NAME . PLIST)."
@@ -356,6 +360,45 @@ See the commentary at the top of this file for why."
        :mounts (plist-get plist :mounts)
        :log-throttle log-throttle))))
 
+(cl-defstruct (iit-service (:constructor iit--make-service) (:copier nil))
+  name image args env ports ready)
+
+(defconst iit--service-keys '(:image :args :env :ports :ready))
+
+(defun iit--parse-service (spec)
+  "Parse the service SPEC, (NAME . PLIST)."
+  (let* ((spec (if (consp spec) spec (list spec)))
+         (name (car spec))
+         (plist (cdr spec)))
+    (unless (and name (or (symbolp name) (stringp name)))
+      (error "Invalid service name in %S" spec))
+    (unless (zerop (% (length plist) 2))
+      (error "Odd number of options for service %s" name))
+    (cl-loop for key in plist by #'cddr
+             unless (memq key iit--service-keys)
+             do (error "Unknown option %S for service %s" key name))
+    (let ((name (format "%s" name))
+          (image (plist-get plist :image))
+          (args (plist-get plist :args))
+          (env (plist-get plist :env))
+          (ports (plist-get plist :ports))
+          (ready (plist-get plist :ready)))
+      (unless (stringp image)
+        (error "Service %s needs an :image" name))
+      (unless (and (listp args) (cl-every #'stringp args))
+        (error ":args of service %s must be a list of strings" name))
+      (unless (and (listp env) (cl-every (lambda (e) (and (stringp e) (string-search "=" e))) env))
+        (error ":env of service %s must be a list of NAME=VALUE strings" name))
+      (unless (and (listp ports) (cl-every #'natnump ports))
+        (error ":ports of service %s must be a list of port numbers" name))
+      (pcase ready
+        ((or 'nil (pred stringp)) nil)
+        (`(http ,(and port (pred natnump)) ,(pred stringp))
+         (unless (memq port ports)
+           (error "Port %s in :ready of service %s isn't in its :ports" port name)))
+        (_ (error ":ready of service %s must be a regexp or (http PORT PATH)" name)))
+      (iit--make-service :name name :image image :args args :env env :ports ports :ready ready))))
+
 (defun iit-parse-cluster-spec (spec)
   "Parse the cluster SPEC of `iit-with-cluster' into a `iit-cluster'."
   (let (nodes options)
@@ -374,11 +417,14 @@ See the commentary at the top of this file for why."
     (unless nodes
       (error "A cluster needs at least one node"))
     (setq nodes (nreverse nodes))
-    (let ((names (mapcar #'iit-node-name nodes)))
+    (let* ((services (mapcar #'iit--parse-service (plist-get options :services)))
+           (names (append (mapcar #'iit-node-name nodes) (mapcar #'iit-service-name services))))
       (unless (equal names (delete-dups (copy-sequence names)))
-        (error "Duplicate node names in %S" names)))
+        (error "Duplicate node or service names in %S" names))
+      (setq options (plist-put options :services services)))
     (let ((cluster (iit--make-cluster
                     :nodes nodes
+                    :services (plist-get options :services)
                     :global-zones (mapcar (lambda (z) (format "%s" z))
                                           (plist-get options :global-zones))
                     :start (if (plist-member options :start) (plist-get options :start) t))))
@@ -721,10 +767,11 @@ it timed out waiting for DESCRIPTION."
 (defvar iit-curl-program "curl"
   "The curl executable used for HTTP requests.")
 
-(defun iit-http-request (method url &optional body username password)
-  "Send an HTTP request using METHOD to URL and return the parsed JSON response.
-The request can have an optional BODY and use basic authentication with
-USERNAME and PASSWORD.  TLS certificates are not verified.
+(defun iit-http-request-string (method url &optional body username password)
+  "Send an HTTP request using METHOD to URL and return the response body.
+The request can have an optional BODY, which is encoded as JSON, and use basic
+authentication with USERNAME and PASSWORD.  TLS certificates are not verified.
+HTTP error statuses are not treated as errors, the body is returned anyway.
 
 This uses curl rather than url.el, whose connection reuse breaks when the
 server goes away between requests, as it does when nodes are restarted."
@@ -750,12 +797,17 @@ server goes away between requests, as it does when nodes are restarted."
           (with-temp-buffer
             (let ((coding-system-for-read 'utf-8))
               (insert-file-contents stdout-file))
-            (condition-case nil
-                (json-parse-buffer :object-type 'alist :array-type 'list)
-              (json-error
-               (error "%s %s returned invalid JSON: %s" method url (buffer-string))))))
+            (buffer-string)))
       (delete-file stdout-file)
       (delete-file stderr-file))))
+
+(defun iit-http-request (method url &optional body username password)
+  "Send an HTTP request like `iit-http-request-string' and parse the JSON response."
+  (let ((response (iit-http-request-string method url body username password)))
+    (condition-case nil
+        (json-parse-string response :object-type 'alist :array-type 'list)
+      (json-error
+       (error "%s %s returned invalid JSON: %s" method url response)))))
 
 (defun iit-api-request (method node path &optional body)
   "Send a request using METHOD to the API of NODE (default: first node) at PATH."
@@ -764,6 +816,98 @@ server goes away between requests, as it does when nodes are restarted."
                               (iit-node-address (or node (iit-default-node)))
                               (string-remove-prefix "/" path))
                       body iit-api-user iit-api-password))
+
+;;;; Services
+
+(defun iit--service (service)
+  "Return the `iit-service' designated by SERVICE: a struct, symbol or string."
+  (if (iit-service-p service)
+      service
+    (or (and iit-current-cluster
+             (cl-find (format "%s" service) (iit-cluster-services iit-current-cluster)
+                      :key #'iit-service-name :test #'equal))
+        (error "No service %s in the current cluster" service))))
+
+(defun iit-service-container (service)
+  "Return the container name of SERVICE."
+  (concat iit-prefix (iit-service-name (iit--service service))))
+
+(defun iit-service-address (service port)
+  "Return HOST:PORT under which PORT of SERVICE is reachable from the host.
+PORT has to be one of the service's :ports."
+  (let ((service (iit--service service)))
+    (unless (memq port (iit-service-ports service))
+      (error "Port %s of service %s isn't published" port (iit-service-name service)))
+    (car (split-string (iit-podman "port" (iit-service-container service) (format "%s/tcp" port))
+                       "\n" t))))
+
+(defun iit-service-logs (service)
+  "Return the output of SERVICE's container so far."
+  (pcase-let ((`(,_ ,out ,err) (iit--podman-run (list "logs" (iit-service-container service)))))
+    (string-trim (concat out "\n" err))))
+
+(defun iit--service-ready-p (service)
+  "Return non-nil if SERVICE passes the check given by its :ready option."
+  (pcase (iit-service-ready service)
+    ('nil t)
+    ((and (pred stringp) regexp) (string-match-p regexp (iit-service-logs service)))
+    (`(http ,port ,path)
+     (eql 0 (call-process iit-curl-program nil nil nil
+                          "--silent" "--fail" "--max-time" "5" "--output" "/dev/null"
+                          (format "http://%s/%s" (iit-service-address service port)
+                                  (string-remove-prefix "/" path)))))))
+
+(defun iit--wait-service-ready (service)
+  "Wait until SERVICE is ready, failing the test if it stops or takes too long."
+  (let ((deadline (+ (float-time) iit-log-timeout)))
+    (while (not (iit--service-ready-p service))
+      (let ((problem (cond ((not (iit-podman-ok-p "container" "exists" (iit-service-container service)))
+                            "doesn't exist")
+                           ((not (equal (iit-podman "inspect" "-f" "{{.State.Running}}"
+                                                    (iit-service-container service))
+                                        "true"))
+                            "stopped running")
+                           ((> (float-time) deadline)
+                            (format "wasn't ready after %ss" iit-log-timeout)))))
+        (when problem
+          (ert-fail (format "Service %s %s\n\nLast lines of podman logs:\n%s"
+                            (iit-service-name service) problem
+                            (iit--last-lines (iit-service-logs service) 30)))))
+      (sleep-for 0.5))))
+
+(defun iit-service-start (&rest services)
+  "Start SERVICES (default: all) and wait until they are ready."
+  (let ((services (if services
+                      (mapcar #'iit--service services)
+                    (iit-cluster-services iit-current-cluster))))
+    (when services
+      (message "Starting %s" (string-join (mapcar #'iit-service-name services) ", "))
+      (iit-podman "start" (mapcar #'iit-service-container services))
+      (mapc #'iit--wait-service-ready services))))
+
+(defun iit-service-stop (&rest services)
+  "Stop SERVICES (default: all)."
+  (let ((services (if services
+                      (mapcar #'iit--service services)
+                    (iit-cluster-services iit-current-cluster))))
+    (when services
+      (message "Stopping %s" (string-join (mapcar #'iit-service-name services) ", "))
+      (iit-podman "stop" "-t" iit-stop-timeout (mapcar #'iit-service-container services)))))
+
+(defun iit--create-service-container (cluster service)
+  "Create (but don't start) the container for SERVICE."
+  (let ((name (iit-service-name service)))
+    (iit-podman "create"
+                "--name" (iit-service-container service)
+                "--hostname" name
+                "--network" (iit-cluster-network cluster)
+                "--network-alias" name
+                "--label" iit-label
+                (mapcar (lambda (env) (list "--env" env)) (iit-service-env service))
+                (mapcar (lambda (port) (list "-p" (format "127.0.0.1::%s" port)))
+                        (iit-service-ports service))
+                (iit-service-image service)
+                (iit-service-args service))))
 
 ;;;; Cluster lifecycle
 
@@ -845,23 +989,26 @@ A relative HOST path is relative to the node's directory and created if needed."
   (iit--generate-certificates cluster)
   (message "Creating network and containers")
   (iit-podman "network" "create" "--label" iit-label (iit-cluster-network cluster))
+  (dolist (service (iit-cluster-services cluster))
+    (iit--create-service-container cluster service))
   (dolist (node (iit-cluster-nodes cluster))
-    (iit--create-container cluster node)))
+    (iit--create-container cluster node))
+  (apply #'iit-service-start (iit-cluster-services cluster)))
 
 (defun iit--teardown-cluster (cluster ok)
   "Remove everything belonging to CLUSTER, keeping some of it if not OK."
   (let ((nodes (iit-cluster-nodes cluster))
+        (containers (append (mapcar #'iit-node-container (iit-cluster-nodes cluster))
+                            (mapcar #'iit-service-container (iit-cluster-services cluster))))
         (dir (iit-cluster-dir cluster)))
     ;; Kept containers with a throttled log stop once the FIFO is full.
     (mapc #'iit--stop-log-throttle nodes)
     (if (and (not ok) iit-keep-on-failure)
-        (message "Keeping containers %s"
-                 (string-join (mapcar #'iit-node-container nodes) ", "))
+        (message "Keeping containers %s" (string-join containers ", "))
       (with-demoted-errors "Cluster cleanup failed: %S"
         (message "Removing cluster")
         (mapc #'iit--forget-connections nodes)
-        (iit--podman-run (list "rm" "-f" "-v" "--ignore" "-t" "0"
-                                 (mapcar #'iit-node-container nodes)))
+        (iit--podman-run (list "rm" "-f" "-v" "--ignore" "-t" "0" containers))
         (iit--podman-run (list "network" "rm" "-f" (iit-cluster-network cluster)))))
     (when dir
       (if ok
@@ -914,8 +1061,25 @@ Cluster options:
 
   :global-zones LIST  names of global zones
   :start BOOL         start all nodes before BODY (default t)
+  :services LIST      containers from other images, see below
 
-All nodes share a network, where they can reach each other by node name.
+A service spec is (NAME . OPTIONS) with these options:
+
+  :image IMAGE     fully qualified image name, pulled if missing
+  :args LIST       arguments passed to the image's entrypoint
+  :env LIST        environment variables as \"NAME=VALUE\" strings
+  :ports LIST      container ports to publish on the host, see
+                   `iit-service-address'
+  :ready CHECK     how to tell that the service has started: a regexp that
+                   has to appear in its output, or (http PORT PATH) for a
+                   path that has to return a success status
+
+Services are always started, before the nodes, and waited for until they are
+ready.  They can be stopped and started again with `iit-service-stop' and
+`iit-service-start'.
+
+All nodes and services share a network, where they can reach each other by
+name.
 Inside BODY, functions like `iit-node-start' or `iit-expect-log' take
 node names as symbols."
   (declare (indent 1) (debug (sexp body)))
@@ -1016,6 +1180,32 @@ apply Notification \"mail\" to Host {
   (should-error (iit-parse-cluster-spec '(master-1 :bogus t)))
   (should-error (iit-parse-cluster-spec '((master-1 :log-throttle ("Copying" "1")))))
   (should-error (iit-parse-cluster-spec '((master-1 :log-throttle "Copying")))))
+
+(ert-deftest iit-service-spec-parsing ()
+  :tags '(:unit)
+  (let* ((cluster (iit-parse-cluster-spec
+                   '(master-1
+                     :services ((db :image "docker.io/library/db:1"
+                                    :args ("--port=1234")
+                                    :env ("A=b")
+                                    :ports (1234 80)
+                                    :ready (http 80 "/health"))
+                                (sink :image "docker.io/library/sink:1" :ready "listening")))))
+         (services (iit-cluster-services cluster)))
+    (should (equal (mapcar #'iit-service-name services) '("db" "sink")))
+    (should (equal (iit-service-args (car services)) '("--port=1234")))
+    (should (equal (iit-service-ports (car services)) '(1234 80)))
+    (should (equal (iit-service-ready (cadr services)) "listening")))
+  (should (null (iit-cluster-services (iit-parse-cluster-spec '(master-1)))))
+  (cl-flet ((parse (service) (iit-parse-cluster-spec `(master-1 :services (,service)))))
+    (should-error (parse '(db)))
+    (should-error (parse '(db :image "i" :bogus t)))
+    (should-error (parse '(db :image "i" :args "--x")))
+    (should-error (parse '(db :image "i" :env ("A"))))
+    (should-error (parse '(db :image "i" :ports ("80"))))
+    (should-error (parse '(db :image "i" :ready (http 80 "/health"))))
+    (should-error (parse '(db :image "i" :ready (tcp 80))))
+    (should-error (parse '(master-1 :image "i")))))
 
 (ert-deftest iit-node-config-files ()
   :tags '(:unit)
