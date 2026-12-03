@@ -22,10 +22,11 @@
 For services, NAME is the full name \"HOST!SERVICE\"."
   (format "v1/objects/%ss/%s" type (url-hexify-string name)))
 
-(defun api-create-object (type name &optional node)
-  "Create an object of TYPE (e.g. `host') with NAME through the API of NODE."
+(defun api-create-object (type name &optional node attrs)
+  "Create an object of TYPE (e.g. `host') with NAME through the API of NODE.
+ATTRS is an alist of additional attributes."
   (let ((response (iit-api-request 'PUT node (api-object-path type name)
-                                   '((attrs . ((check_command . "dummy")))))))
+                                   `((attrs . ((check_command . "dummy") ,@attrs))))))
     (should (equal (caar response) 'results))
     (should (equal (alist-get 'code (cadar response)) 200))))
 
@@ -64,9 +65,9 @@ The value is the one in the memory of NODE."
                          (string-trim (buffer-string)))))
     (expand-file-name (format "conf.d/%ss/" type) (expand-file-name active-stage api-path))))
 
-(defun api-create-host (name &optional node)
-  "Create a host with NAME through the API of NODE."
-  (api-create-object 'host name node))
+(defun api-create-host (name &optional node attrs)
+  "Create a host with NAME and the additional ATTRS through the API of NODE."
+  (api-create-object 'host name node attrs))
 
 (defun api-delete-host (name &optional node)
   "Delete the host with NAME through the API of NODE."
@@ -127,10 +128,81 @@ They do nothing but make loading the config, and thus a reload, take longer."
               files)))
     (nreverse files)))
 
+(defun api-process-host-check-result (name output &optional node)
+  "Submit a check result with OUTPUT for the host NAME via the API of NODE."
+  (let ((response (iit-api-request 'POST node "v1/actions/process-check-result"
+                                   `((type . "Host")
+                                     (filter . ,(format "host.name==%S" name))
+                                     (exit_status . 0)
+                                     (plugin_output . ,output)))))
+    (should (equal (alist-get 'code (car (alist-get 'results response))) 200))))
+
 (defun api-object-count (type node)
   "Return the number of objects of TYPE (e.g. `host') in the memory of NODE."
   (length (alist-get 'results (iit-api-request 'GET node (format "v1/objects/%ss?attrs=name"
                                                                 type)))))
+
+(defconst notice-main-log-file
+  '("features-enabled/mainlog.conf"
+    (object FileLogger "main-log"
+            (severity "notice")
+            (path (raw "LogDir + \"/icinga2.log\""))))
+  "A :files entry for a main log with severity notice.
+Use it instead of the `mainlog' feature to see when messages are relayed or
+received.  Within a single log, the order of the lines is the order they were
+logged in.")
+
+;; A node syncs the config of each zone it has a config directory for to every peer that
+;; connects, synchronously and before it replays its log to the peer, and logs a line per
+;; zone.  With `sync-delay-zones' and `sync-delay-throttle' on a node, it takes a while to
+;; get to the replay after a peer has connected, while it already processes the peer's
+;; messages.  Sending messages doesn't slow the sync down, as it only queues them.
+;;
+;; All nodes need the zones, so that none of them gets config for zones it doesn't know,
+;; and the same config files, so that none of them takes the config of a peer and reloads.
+;; While the throttled node is blocked, everything else it logs with severity information
+;; or higher waits as well, a few seconds at most.
+
+(defconst sync-delay-zone-count 1500
+  "Number of global zones that `sync-delay-zones' creates.")
+
+(defun sync-delay-zones ()
+  "Return the names of the global zones that slow down the config sync."
+  (let (zones)
+    (dotimes (i sync-delay-zone-count)
+      (push (format "sync-delay-%d" i) zones))
+    (nreverse zones)))
+
+(defun sync-delay-zone-files ()
+  "Return :files entries with a config file for each of `sync-delay-zones'."
+  (mapcar (lambda (zone)
+            `(,(format "zones.d/%s/sync-delay.conf" zone)
+              "// Only here to slow down the config sync, see `sync-delay-zones'."))
+          (sync-delay-zones)))
+
+(defconst sync-delay-throttle '("Syncing configuration files for global zone 'sync-delay-" 0.02)
+  "The :log-throttle that makes a node with `sync-delay-zones' sync slowly.
+After the first few hundred zones, which fill the buffers, every zone takes
+this long.")
+
+(defun api-endpoint-log-position (node endpoint kind)
+  "Return the KIND log position that NODE has for ENDPOINT, 0 if it has none.
+KIND is `local', how far ENDPOINT has acknowledged NODE's replay log, or
+`remote', the timestamp of the newest logged message NODE got from ENDPOINT."
+  (or (api-object-attr 'endpoint (format "%s" endpoint)
+                       (intern (format "%s_log_position" kind)) node)
+      0))
+
+(defun check-log-position-acknowledged (node peer)
+  "Check that NODE's local log position for PEER isn't ahead of what PEER got.
+PEER only ever acknowledges the newest message it got from NODE, so NODE's
+local log position for PEER must not be ahead of PEER's remote log position for
+NODE.  Only holds if PEER sends NODE no messages that NODE relays, see
+`cluster-replay-log-position-during-sync'."
+  ;; The remote log position never decreases, so reading it last can't make the check fail.
+  (let* ((local (api-endpoint-log-position node peer 'local))
+         (remote (api-endpoint-log-position peer node 'remote)))
+    (should (<= local remote))))
 
 (defun config-update-sizes (node zone)
   "Return the sizes of the config updates for ZONE that NODE applied.
@@ -529,6 +601,201 @@ the config changed again (Icinga/icinga2#11175)."
       (iit-expect-log 'satellite iit-ready-regexp 2)
       (iit-expect-log 'satellite (regexp-quote "from endpoint 'master-2' are equal to production"))
       (should (= (api-object-count 'host 'satellite) num-hosts)))))
+
+;;;; Replay log tests
+
+(ert-deftest cluster-replay-log-position-during-sync ()
+  "Test that relaying during the sync of a peer doesn't make its replay skip messages.
+
+When a node relays a message, it advances the log position of the endpoints it
+skips, like the one it got the message from, as they don't need it.  A peer that
+has just connected is synced first and gets the replay log only afterwards,
+starting at its log position.  Messages from the peer that were relayed during
+the sync used to move its log position past everything it still needed, so the
+replay skipped those messages."
+  :tags '(:cluster)
+  ;; master-1's log shows when it relays the check result from master-2.  master-1 doesn't run
+  ;; checks, so all check results it relays come from master-2.  master-1 syncs slowly, see
+  ;; `sync-delay-zones'.
+  (iit-with-cluster ((master-1 :zone "master" :features (api)
+                               :files (,notice-main-log-file ,@(sync-delay-zone-files))
+                               :log-throttle ,sync-delay-throttle)
+                     (master-2 :zone "master" :files ,(sync-delay-zone-files))
+                     :global-zones ,(sync-delay-zones))
+    ;; master-1 logs requests with severity information, which would wait for the sync.
+    (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
+
+    (iit-log-mark)
+    (api-create-host "test-host-deleted" 'master-1)
+    (api-create-host "test-host-checked" 'master-1)
+    (iit-expect-log 'master-2 (regexp-quote "Created and activated object 'test-host-checked'"))
+
+    ;; master-1 gets a deletion in its replay log for master-2.
+    (iit-node-stop 'master-2)
+    (api-delete-host "test-host-deleted" 'master-1)
+    (iit-node-stop 'master-1)
+
+    ;; master-2 gets a check result in its replay log for master-1.  It replays the check result
+    ;; once it has synced master-1, which is quick.  So master-1 relays the check result,
+    ;; skipping master-2, while it's still syncing master-2.
+    (iit-node-start 'master-2)
+    (api-process-host-check-result "test-host-checked" "check result during sync" 'master-2)
+
+    (iit-node-start 'master-1)
+    (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
+
+    ;; If this fails, master-1 got the check result too late for the test to be meaningful.
+    (let* ((log (iit-node-log 'master-1))
+           (relayed (string-search "Relaying 'event::CheckResult' message" log))
+           (replay (string-search "Sending replay log for endpoint 'master-2'" log)))
+      (should relayed)
+      (should replay)
+      (should (< relayed replay)))
+
+    ;; Cluster messages are processed in order, so once master-2 has a host created after the
+    ;; sync, it has processed the replay log as well.
+    (api-create-host "sync-marker" 'master-1)
+    (iit-expect-log 'master-2 (regexp-quote "Created and activated object 'sync-marker'"))
+
+    ;; The deletion must have reached master-2 through the replay log.
+    (should-not (api-host-exists-p "test-host-deleted" 'master-2))
+    (should-not (file-exists-p (expand-file-name "test-host-deleted.conf"
+                                                 (api-hosts-dir 'master-2))))
+    (should (api-host-exists-p "test-host-checked" 'master-2))))
+
+(ert-deftest cluster-replay-log-position-advances ()
+  "Test that log positions follow the messages that were actually received.
+
+A node only replays messages after its local log position for a peer, which the
+peer advances by acknowledging the newest message it got.  This tests that the
+position advances during normal operation and through a replay, but never past
+what the peer got.  While replaying its log, a node used to send the peer its
+own replay progress as the acknowledgement for the peer's log, so the peer's
+position jumped to the current time."
+  :tags '(:cluster)
+  ;; Only master-1 sends logged messages: check results for a host master-2 doesn't know.  master-2
+  ;; ignores them, so it doesn't relay them, which would move its log positions as well.  Neither
+  ;; master runs checks.
+  (iit-with-cluster ((master-1 :zone "master" :features (api mainlog)
+                               :files (("conf.d/local-hosts.conf"
+                                        (object Host "master-1-only" (check_command "dummy")
+                                                (enable_active_checks nil)))))
+                     (master-2 :zone "master" :features (api mainlog)))
+    (cl-labels ((send-check-results (count)
+                  ;; Return a time before the last check result was sent.
+                  (let (time)
+                    (dotimes (i count)
+                      (setq time (float-time))
+                      (api-process-host-check-result "master-1-only" (format "check result %d" i)
+                                                     'master-1))
+                    time))
+                (wait-for-position (node endpoint kind time)
+                  (iit-wait-until (format "%s's %s log position for %s to reach %s"
+                                          node kind endpoint time)
+                                  (lambda ()
+                                    (>= (api-endpoint-log-position node endpoint kind) time))))
+                (check-positions ()
+                  (check-log-position-acknowledged 'master-1 'master-2)
+                  (check-log-position-acknowledged 'master-2 'master-1)))
+      ;; While both masters are connected, master-2 gets the check results directly and
+      ;; acknowledges them.
+      (let ((time (send-check-results 5)))
+        (wait-for-position 'master-2 'master-1 'remote time)
+        (wait-for-position 'master-1 'master-2 'local time))
+      (check-positions)
+
+      ;; While master-2 is down, master-1 logs the check results for it.  It replays them once
+      ;; master-2 is back, and master-2 acknowledges them.  The replay used to send a log position
+      ;; only when the replayed messages were more than 10 s after the start of the replay.
+      (iit-node-stop 'master-2)
+      (let ((time (send-check-results 5)))
+        (sleep-for 15)
+        (iit-log-mark 'master-1)
+        (iit-node-start 'master-2)
+        (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
+        (iit-expect-log 'master-2 (regexp-quote "Finished syncing endpoint 'master-1'"))
+        (should (string-match-p "Replayed [1-9][0-9]* messages" (iit-node-log 'master-1)))
+        (wait-for-position 'master-2 'master-1 'remote time)
+        (wait-for-position 'master-1 'master-2 'local time))
+      (check-positions)
+
+      ;; master-2 has acknowledged everything master-1 logged for it, so a reconnect replays
+      ;; nothing.  Replaying no messages is logged with severity notice only.
+      (wait-for-position 'master-1 'master-2 'local
+                         (api-endpoint-log-position 'master-2 'master-1 'remote))
+      (iit-node-stop 'master-2)
+      (iit-log-mark 'master-1)
+      (iit-node-start 'master-2)
+      (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
+      (should-not (string-match-p "Replayed [0-9]+ messages" (iit-node-log 'master-1)))
+      (check-positions))))
+
+(ert-deftest cluster-replay-log-both-directions ()
+  "Test that both nodes' replay logs are replayed when they reconnect.
+
+When two nodes reconnect after each logged messages for the other, both replay
+their logs at the same time.  Each replay starts at the local log position the
+node has for its peer.  While replaying, a node used to send the peer its own
+replay progress, the current time once it got to its current log file, as the
+peer's local log position.  If the peer started its own replay only afterwards,
+it skipped all messages it had logged before."
+  :tags '(:cluster)
+  ;; master-2's log shows when it gets master-1's replay log and starts its own.  Neither master
+  ;; runs checks, so all check results come from the API.  master-2 syncs slowly, see
+  ;; `sync-delay-zones'.
+  (iit-with-cluster ((master-1 :zone "master" :features (api mainlog)
+                               :files (("conf.d/local-hosts.conf"
+                                        (object Host "master-1-only" (check_command "dummy")
+                                                (enable_active_checks nil)))
+                                       ,@(sync-delay-zone-files)))
+                     (master-2 :zone "master" :features (api)
+                               :files (,notice-main-log-file ,@(sync-delay-zone-files))
+                               :log-throttle ,sync-delay-throttle)
+                     :global-zones ,(sync-delay-zones))
+    ;; master-2 logs requests with severity information, which would wait for the sync.
+    (iit-expect-log 'master-2 (regexp-quote "Finished syncing endpoint 'master-1'"))
+
+    (iit-log-mark)
+    (api-create-host "test-host-checked" 'master-1)
+    (iit-expect-log 'master-2 (regexp-quote "Created and activated object 'test-host-checked'"))
+
+    ;; master-2 gets a check result in its replay log for master-1.
+    (iit-node-stop 'master-1)
+    (api-process-host-check-result "test-host-checked" "check result for master-1" 'master-2)
+    (iit-node-stop 'master-2)
+
+    ;; master-1 gets a check result in its replay log for master-2, for a host master-2 doesn't
+    ;; know.  So master-2 doesn't relay it, which would move its log position for master-1 (see
+    ;; `cluster-replay-log-position-during-sync').  master-1 replays it right after it has synced
+    ;; master-2, while master-2 is still syncing master-1.  The replay used to send its progress
+    ;; only when the replayed messages were more than 10 s after the start of the replay.
+    (iit-node-start 'master-1)
+    (api-process-host-check-result "master-1-only" "check result for master-2" 'master-1)
+    (sleep-for 15)
+
+    (iit-node-start 'master-2)
+    (iit-expect-log 'master-2 (regexp-quote "Finished syncing endpoint 'master-1'"))
+    (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
+
+    ;; If this fails, master-2 started its replay too early for the test to be meaningful.
+    (let* ((log (iit-node-log 'master-2))
+           (received (string-search
+                      "Received 'event::CheckResult' message from identity 'master-1'" log))
+           (replay (string-search "Sending replay log for endpoint 'master-1'" log)))
+      (should received)
+      (should replay)
+      (should (< received replay)))
+
+    ;; Cluster messages are processed in order, so once master-1 has a host created after the
+    ;; sync, it has processed the replay log as well.
+    (iit-log-mark 'master-1)
+    (api-create-host "sync-marker" 'master-2)
+    (iit-expect-log 'master-1 (regexp-quote "Created and activated object 'sync-marker'"))
+
+    ;; The check result must have reached master-1 through master-2's replay log.
+    (should (equal (alist-get 'output (api-host-attr "test-host-checked" 'last_check_result
+                                                     'master-1))
+                   "check result for master-1"))))
 
 (provide 'iit-cluster)
 ;;; iit-cluster.el ends here
