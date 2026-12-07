@@ -303,8 +303,8 @@ afterwards, so that each writer runs on one of the masters."
                        (master-2 :zone "master" :files (,config))
                        :start nil)
       (cl-labels ((wait-activated (node)
-                    ;; ApiListener logs `iit-ready-regexp' before the writers are activated, so wait
-                    ;; for the end of the activation instead.  Fails if NODE crashes before.
+                    ;; The same as `iit-ready-regexp', spelled out because the checks below rely on
+                    ;; the end of the activation.  Fails if NODE crashes before.
                     (iit-expect-log node (regexp-quote "Activated all objects.")))
                   (check-connected-during-activation (node other)
                     ;; If this fails, NODE activated its objects too fast for the test to be

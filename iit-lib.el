@@ -85,8 +85,10 @@ useful when running a single test.")
 (defvar iit-stop-timeout 30
   "Seconds podman waits for Icinga 2 to shut down before killing it.")
 
-(defvar iit-ready-regexp (regexp-quote "/ApiListener: 'api' started.")
-  "Log pattern indicating that a node has finished starting up.")
+(defvar iit-ready-regexp (regexp-quote "/ConfigItem: Activated all objects.")
+  "Log pattern indicating that a node has finished starting up.
+ApiListener logs that it has started before it copies the local zone directories
+and opens its port, so the API may not accept connections yet at that point.")
 
 (defvar iit-api-user "root")
 (defvar iit-api-password "icinga")
