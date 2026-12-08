@@ -12,72 +12,81 @@
 
 (require 'ert)
 (require 'iit-lib)
+(require 'iso8601)
 
 ;;;; Helpers
 
 ;;;;; VictoriaMetrics
 
 ;; VictoriaMetrics serves as the backend for writers that would otherwise need a separate service
-;; each: it accepts the Graphite plaintext and the OpenTSDB telnet protocol, and returns what it
-;; received through its HTTP API.
+;; each: it accepts the Graphite plaintext and the OpenTSDB telnet protocol, the InfluxDB line
+;; protocol (v1 and v2 write API) and OTLP metrics, and returns what it received through its HTTP
+;; API.
 
 (defconst victoriametrics-image "docker.io/victoriametrics/victoria-metrics:v1.157.0"
   "The VictoriaMetrics image used as perfdata backend.")
 
 (defconst victoriametrics-http-port 8428)
 
-(defun victoriametrics-service ()
+(defun victoriametrics-service (&rest args)
   "Return the spec of a VictoriaMetrics service for `iit-with-cluster'.
-It listens for Graphite on port 2003 and for OpenTSDB on port 4242."
+It listens for Graphite on port 2003 and for OpenTSDB on port 4242.  The
+InfluxDB and OTLP endpoints are served on `victoriametrics-http-port'.  ARGS
+are additional command line arguments."
   `(victoriametrics :image ,victoriametrics-image
                     :args ("-graphiteListenAddr=:2003"
-                           "-opentsdbListenAddr=:4242")
+                           "-opentsdbListenAddr=:4242"
+                           ,@args)
                     :ports (,victoriametrics-http-port)
                     :ready (http ,victoriametrics-http-port "/health")))
 
-(defun victoriametrics--series-key (metric)
+(defun victoriametrics--series-key (metric &optional masked-labels)
   "Return a string identifying the series with the labels METRIC.
-It has the form NAME{LABEL=VALUE,...} with the labels sorted by name."
+It has the form NAME{LABEL=VALUE,...} with the labels sorted by name.  The
+values of labels in MASKED-LABELS, a list of symbols, are replaced with *."
   (let ((name (alist-get '__name__ metric))
         (labels (sort (cl-loop for (label . value) in metric
                                unless (eq label '__name__)
-                               collect (format "%s=%s" label value))
+                               collect (format "%s=%s" label
+                                               (if (memq label masked-labels) "*" value)))
                       #'string<)))
     (if labels
         (format "%s{%s}" name (string-join labels ","))
       name)))
 
-(defun victoriametrics-parse-export (export)
+(defun victoriametrics-parse-export (export &optional masked-labels)
   "Parse the response of /api/v1/export into a list of (SERIES VALUE SECONDS).
 EXPORT has one JSON object per line and series, see
-`victoriametrics--series-key' for SERIES."
+`victoriametrics--series-key' for SERIES and MASKED-LABELS."
   (cl-loop for line in (split-string export "\n" t)
            for series = (json-parse-string line :object-type 'alist :array-type 'list)
-           for key = (victoriametrics--series-key (alist-get 'metric series))
+           for key = (victoriametrics--series-key (alist-get 'metric series) masked-labels)
            nconc (cl-loop for value in (alist-get 'values series)
                           for ms in (alist-get 'timestamps series)
                           collect (list key (float value) (/ ms 1000)))))
 
-(defun victoriametrics-samples ()
+(defun victoriametrics-samples (&optional masked-labels)
   "Return all samples VictoriaMetrics has received.
-See `victoriametrics-parse-export' for the format."
+See `victoriametrics-parse-export' for the format and MASKED-LABELS."
   (let ((address (iit-service-address 'victoriametrics victoriametrics-http-port)))
     ;; Make recently received samples visible to queries.
     (iit-http-request-string 'GET (format "http://%s/internal/force_flush" address))
     (victoriametrics-parse-export
      (iit-http-request-string 'GET (format "http://%s/api/v1/export?match[]=%s" address
-                                           (url-hexify-string "{__name__=~\".+\"}"))))))
+                                           (url-hexify-string "{__name__=~\".+\"}")))
+     masked-labels)))
 
-(defun expect-perfdata-samples (expected timestamp)
+(defun expect-perfdata-samples (expected timestamp &optional masked-labels)
   "Wait until VictoriaMetrics has received the samples EXPECTED and check them.
 EXPECTED is a list of (SERIES VALUE), see `victoriametrics-parse-export', where
 a VALUE of nil matches any value.  Every series must have exactly one sample at
-TIMESTAMP, and there must be no other series."
+TIMESTAMP, and there must be no other series.  Labels in MASKED-LABELS must be
+present, but their values are written as * in EXPECTED, as they vary."
   (let ((series (mapcar #'car expected)))
     (iit-wait-until
      "the perfdata to arrive in VictoriaMetrics"
      (lambda ()
-       (let ((received (mapcar #'car (victoriametrics-samples))))
+       (let ((received (mapcar #'car (victoriametrics-samples masked-labels))))
          (cl-every (lambda (s) (member s received)) series))))
     (cl-flet ((normalize (samples)
                 (sort samples (lambda (a b) (string< (car a) (car b))))))
@@ -86,13 +95,65 @@ TIMESTAMP, and there must be no other series."
                                 (list series
                                       (if (cadr (assoc series expected)) value 'any)
                                       seconds))
-                              (victoriametrics-samples)))
+                              (victoriametrics-samples masked-labels)))
                      (normalize
                       (mapcar (pcase-lambda (`(,series ,value))
                                 (list series (if value (float value) 'any) timestamp))
                               expected)))))))
 
+;;;;; Elasticsearch
+
+;; Elasticsearch 9 fails to start if the kernel has no /proc/self/coredump_filter, which it
+;; unconditionally writes to on Linux, and that only exists with CONFIG_COREDUMP.  8.x doesn't touch
+;; it, and is what the Icinga 2 documentation requires anyway.
+(defconst elasticsearch-image "docker.elastic.co/elasticsearch/elasticsearch:8.19.0"
+  "The Elasticsearch image used as backend of ElasticsearchWriter.")
+
+(defconst elasticsearch-http-port 9200)
+
+(defun elasticsearch-service ()
+  "Return the spec of a single-node Elasticsearch service for `iit-with-cluster'.
+Security is disabled, so it speaks plain HTTP without authentication, and the
+disk watermarks are ignored, so that indices can be allocated on a fuller disk."
+  `(elasticsearch :image ,elasticsearch-image
+                  :env ("discovery.type=single-node"
+                        "xpack.security.enabled=false"
+                        "cluster.routing.allocation.disk.threshold_enabled=false"
+                        "ES_JAVA_OPTS=-Xms512m -Xmx512m")
+                  :ports (,elasticsearch-http-port)
+                  :ready (http ,elasticsearch-http-port
+                               "/_cluster/health?wait_for_status=yellow&timeout=1s")))
+
+(defun elasticsearch-documents (index-pattern)
+  "Return the sources of all documents in the indices matching INDEX-PATTERN.
+Each is an alist with the field names as symbols, in no particular order."
+  (let ((url (format "http://%s/%s" (iit-service-address 'elasticsearch elasticsearch-http-port)
+                     index-pattern)))
+    ;; Make recently indexed documents visible to searches.
+    (iit-http-request-string 'POST (concat url "/_refresh"))
+    (mapcar (lambda (hit) (alist-get '_source hit))
+            (alist-get 'hits (alist-get 'hits (iit-http-request 'GET (concat url "/_search?size=100")))))))
+
+(defun elasticsearch-timestamp-seconds (timestamp)
+  "Return the seconds since the epoch of the ElasticsearchWriter TIMESTAMP.
+It has the form 2017-09-11T10:56:21.463+0200."
+  (float-time (encode-time (iso8601-parse timestamp t))))
+
 ;;;;; Check results
+
+(defconst perfdata-objects-file
+  '("conf.d/perfdata-objects.conf"
+    (object Host "web.example.com"
+            (check_command "dummy")
+            (enable_active_checks nil))
+    (object Service "s1"
+            (host_name "web.example.com")
+            (check_command "dummy")
+            (enable_active_checks nil)
+            (max_check_attempts 1)))
+  "Config file with the objects `perfdata-process-check-result' is used for.
+The service web.example.com!s1 goes into a hard state with its first check
+result.")
 
 (defun perfdata-process-check-result (node type obj timestamp)
   "Submit a WARNING check result of for OBJ of TYPE at TIMESTAMP to NODE.
@@ -141,6 +202,50 @@ which makes activating all of them take a while."
            collect (alist-get 'name result)))
 
 ;;;; Tests
+
+(ert-deftest perfdata-otlp-basic ()
+  "Test that OTLPMetricsWriter sends perfdata and thresholds of check results."
+  :tags '(:perfdata)
+  (let ((timestamp (truncate (float-time))))
+    (iit-with-cluster ((master-1 :files (("conf.d/otlp.conf"
+                                          (object OTLPMetricsWriter "otlp"
+                                                  (host "victoriametrics")
+                                                  (port ,victoriametrics-http-port)
+                                                  (metrics_endpoint "/opentelemetry/v1/metrics")
+                                                  (flush_interval 1)
+                                                  (enable_send_thresholds t)))
+                                         ,perfdata-objects-file))
+                       ;; VictoriaMetrics would add the scope name and version as labels as well.
+                       :services (,(victoriametrics-service
+                                    "-opentelemetry.promoteScopeMetadata=false")))
+      (iit-expect-log 'master-1 (regexp-quote "'otlp' resumed."))
+      (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
+      ;; VictoriaMetrics keeps the names of metrics and attributes, and adds the resource
+      ;; attributes as labels to every series.
+      (let ((masked '(service.instance.id service.version telemetry.sdk.version))
+            (resource '((service.name . "Icinga 2")
+                        (service.instance.id . "*")
+                        (service.version . "*")
+                        (service.namespace . "icinga")
+                        (telemetry.sdk.language . "cpp")
+                        (telemetry.sdk.name . "Icinga 2 OTel Integration")
+                        (telemetry.sdk.version . "*")
+                        (icinga2.host.name . "web.example.com")
+                        (icinga2.service.name . "s1")
+                        (icinga2.command.name . "dummy"))))
+        (expect-perfdata-samples
+         (mapcar (pcase-lambda (`(,name ,attributes ,value))
+                   (list (victoriametrics--series-key
+                          `((__name__ . ,name) ,@attributes ,@resource))
+                         value))
+                 '(("state_check.perfdata" ((perfdata_label . "load")) 1.5)
+                   ("state_check.perfdata" ((perfdata_label . "rta time")) 0.5)
+                   ("state_check.threshold" ((perfdata_label . "load") (threshold_type . "warning")) 2)
+                   ("state_check.threshold" ((perfdata_label . "load") (threshold_type . "critical")) 3)
+                   ("state_check.threshold" ((perfdata_label . "load") (threshold_type . "min")) 0)
+                   ("state_check.threshold" ((perfdata_label . "load") (threshold_type . "max")) 10)))
+         timestamp
+         masked)))))
 
 (ert-deftest perfdata-otlp-authority-during-activation ()
   "Test that a master doesn't resume HA writers before it has started them.
@@ -216,15 +321,7 @@ afterwards, so that each writer runs on one of the masters."
                                                   (port 2003)
                                                   (enable_send_thresholds t)
                                                   (enable_send_metadata t)))
-                                         ("conf.d/perfdata-objects.conf"
-                                          (object Host "web.example.com"
-                                                  (check_command "dummy")
-                                                  (enable_active_checks nil))
-                                          (object Service "s1"
-                                                  (host_name "web.example.com")
-                                                  (check_command "dummy")
-                                                  (enable_active_checks nil)
-                                                  (max_check_attempts 1)))))
+                                         ,perfdata-objects-file))
                        :services (,(victoriametrics-service)))
       (iit-expect-log 'master-1 (regexp-quote "'graphite' resumed."))
       (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
@@ -257,15 +354,7 @@ afterwards, so that each writer runs on one of the masters."
                                           (object OpenTsdbWriter "opentsdb"
                                                   (host "victoriametrics")
                                                   (port 4242)))
-                                         ("conf.d/perfdata-objects.conf"
-                                          (object Host "web.example.com"
-                                                  (check_command "dummy")
-                                                  (enable_active_checks nil))
-                                          (object Service "s1"
-                                                  (host_name "web.example.com")
-                                                  (check_command "dummy")
-                                                  (enable_active_checks nil)
-                                                  (max_check_attempts 1)))))
+                                         ,perfdata-objects-file))
                        :services (,(victoriametrics-service)))
       (iit-expect-log 'master-1 (regexp-quote "'opentsdb' resumed."))
       (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
@@ -294,6 +383,164 @@ afterwards, so that each writer runs on one of the masters."
                     ("execution_time" nil))))
          timestamp)))))
 
+(defun influxdb-expected-samples (labels)
+  "Return the samples InfluxdbWriter and Influxdb2Writer send for the check result.
+They are those of `perfdata-process-check-result' with the default service
+template, as VictoriaMetrics stores them: as MEASUREMENT_FIELD{TAGS...}.
+LABELS are the labels VictoriaMetrics adds to every series, as a string like
+\"db=icinga2,\", sorted into the tags."
+  (append
+   (mapcar (pcase-lambda (`(,metric ,field ,value))
+             (list (format "dummy_%s{%shostname=web.example.com,metric=%s,service=s1}"
+                           field labels metric)
+                   value))
+           '(("load" "value" 1.5)
+             ("load" "warn" 2)
+             ("load" "crit" 3)
+             ("load" "min" 0)
+             ("load" "max" 10)
+             ;; Escaped as rta\ time in the tag value.
+             ("rta time" "value" 0.5)))
+   ;; Metadata is sent without the metric tag.
+   (mapcar (pcase-lambda (`(,field ,value))
+             (list (format "dummy_%s{%shostname=web.example.com,service=s1}" field labels)
+                   value))
+           '(("state" 1)
+             ("current_attempt" 1)
+             ("max_check_attempts" 1)
+             ("state_type" 1)
+             ;; Sent as true.
+             ("reachable" 1)
+             ("downtime_depth" 0)
+             ("acknowledgement" 0)
+             ("latency" nil)
+             ("execution_time" nil)))))
+
+(ert-deftest perfdata-influxdb-basic ()
+  "Test that InfluxdbWriter sends perfdata and metadata of check results."
+  :tags '(:perfdata)
+  (let ((timestamp (truncate (float-time))))
+    (iit-with-cluster ((master-1 :files (("conf.d/influxdb.conf"
+                                          (object InfluxdbWriter "influxdb"
+                                                  (host "victoriametrics")
+                                                  (port ,victoriametrics-http-port)
+                                                  (database "icinga2")
+                                                  (flush_interval 1s)
+                                                  (enable_send_thresholds t)
+                                                  (enable_send_metadata t)))
+                                         ,perfdata-objects-file))
+                       :services (,(victoriametrics-service)))
+      (iit-expect-log 'master-1 (regexp-quote "'influxdb' resumed."))
+      (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
+      ;; VictoriaMetrics adds the database from the db query parameter as a label.
+      (expect-perfdata-samples (influxdb-expected-samples "db=icinga2,") timestamp))))
+
+(ert-deftest perfdata-influxdb2-basic ()
+  "Test that Influxdb2Writer sends perfdata and metadata of check results."
+  :tags '(:perfdata)
+  (let ((timestamp (truncate (float-time))))
+    (iit-with-cluster ((master-1 :files (("conf.d/influxdb2.conf"
+                                          (object Influxdb2Writer "influxdb2"
+                                                  (host "victoriametrics")
+                                                  (port ,victoriametrics-http-port)
+                                                  (organization "icinga")
+                                                  (bucket "icinga2")
+                                                  ;; VictoriaMetrics doesn't check it.
+                                                  (auth_token "token")
+                                                  (flush_interval 1s)
+                                                  (enable_send_thresholds t)
+                                                  (enable_send_metadata t)))
+                                         ,perfdata-objects-file))
+                       :services (,(victoriametrics-service)))
+      (iit-expect-log 'master-1 (regexp-quote "'influxdb2' resumed."))
+      (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
+      ;; VictoriaMetrics ignores the org and bucket query parameters.
+      (expect-perfdata-samples (influxdb-expected-samples "") timestamp))))
+
+(ert-deftest perfdata-elasticsearch-basic ()
+  "Test that ElasticsearchWriter sends check result and state change events."
+  :tags '(:perfdata)
+  (let ((timestamp (truncate (float-time))))
+    (iit-with-cluster ((master-1 :files (("conf.d/elasticsearch.conf"
+                                          (object ElasticsearchWriter "elasticsearch"
+                                                  (host "elasticsearch")
+                                                  (port ,elasticsearch-http-port)
+                                                  (index "icinga2")
+                                                  (flush_interval 1s)
+                                                  (enable_send_perfdata t)))
+                                         ,perfdata-objects-file))
+                       :services (,(elasticsearch-service)))
+      (iit-expect-log 'master-1 (regexp-quote "'elasticsearch' resumed."))
+      (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
+      (cl-flet ((types (documents)
+                  (sort (mapcar (lambda (doc) (alist-get 'type doc)) documents) #'string<)))
+        ;; The first check result of the service is a state change from OK to WARNING as well.
+        ;; The index has the current date as suffix.
+        (let ((documents (iit-wait-until
+                          "the events to arrive in Elasticsearch"
+                          (lambda ()
+                            (let ((documents (elasticsearch-documents "icinga2-*")))
+                              (and (= (length documents) 2) documents))))))
+          (should (equal (types documents)
+                         '("icinga2.event.checkresult" "icinga2.event.statechange")))
+          (let* ((document (cl-find "icinga2.event.checkresult" documents
+                                    :key (lambda (doc) (alist-get 'type doc)) :test #'equal))
+                 ;; Fields with a value of `any' are only checked for presence.
+                 (expected
+                  '((type . "icinga2.event.checkresult")
+                    (@timestamp . timestamp)
+                    (timestamp . timestamp)
+                    (host . "web.example.com")
+                    (service . "s1")
+                    (check_command . "dummy")
+                    (state . 1)
+                    (last_state . any)
+                    (last_hard_state . any)
+                    (state_type . 1)
+                    (current_check_attempt . 1)
+                    (max_check_attempts . 1)
+                    (reachable . t)
+                    (check_result.output . "WARNING - load is high")
+                    (check_result.check_source . any)
+                    ;; The process-check-result action only derives the state from the exit
+                    ;; status, it doesn't set the exit status of the check result.
+                    (check_result.exit_status . 0)
+                    (check_result.command . any)
+                    (check_result.state . 1)
+                    (check_result.vars_before . any)
+                    (check_result.vars_after . any)
+                    (check_result.execution_start . timestamp)
+                    (check_result.execution_end . timestamp)
+                    (check_result.schedule_start . any)
+                    (check_result.schedule_end . any)
+                    (check_result.latency . any)
+                    (check_result.execution_time . any)
+                    ;; Dots and spaces in labels are replaced, as dots would nest fields.
+                    (check_result.perfdata.load.value . 1.5)
+                    (check_result.perfdata.load.warn . 2)
+                    (check_result.perfdata.load.crit . 3)
+                    (check_result.perfdata.load.min . 0)
+                    (check_result.perfdata.load.max . 10)
+                    (check_result.perfdata.rta_time.value . 0.5))))
+            (should (equal (sort (mapcar #'car document) #'string<)
+                           (sort (mapcar #'car expected) #'string<)))
+            ;; Compare all fields at once, so that a failure shows every mismatch.
+            (cl-flet ((checked (values)
+                        (cl-loop for (field . value) in values
+                                 unless (eq (alist-get field expected) 'any)
+                                 collect (cons field value))))
+              (should (equal (checked
+                              (mapcar (pcase-lambda (`(,field . ,value))
+                                        (cons field
+                                              (if (eq (alist-get field expected) 'timestamp)
+                                                  (elasticsearch-timestamp-seconds value)
+                                                value)))
+                                      (cl-sort (copy-sequence document) #'string< :key #'car)))
+                             (checked
+                              (mapcar (pcase-lambda (`(,field . ,value))
+                                        (cons field (if (eq value 'timestamp) (float timestamp) value)))
+                                      (cl-sort (copy-sequence expected) #'string< :key #'car))))))))))))
+
 ;;;; Self-tests
 
 (ert-deftest victoriametrics-parse-export ()
@@ -305,7 +552,18 @@ afterwards, so that each writer runs on one of the masters."
                  '(("a.b" 1.5 1)
                    ("a.b" 2.0 2)
                    ("c{host=h.example.com,type=service}" 3.0 5))))
+  (should (equal (victoriametrics-parse-export "\
+{\"metric\":{\"__name__\":\"c\",\"service.version\":\"2.15.0\",\"host\":\"h\"},\"values\":[3],\"timestamps\":[5000]}
+"
+                                               '(service.version))
+                 '(("c{host=h,service.version=*}" 3.0 5))))
   (should (null (victoriametrics-parse-export ""))))
+
+(ert-deftest elasticsearch-timestamp-seconds ()
+  :tags '(:self-test)
+  (should (= (elasticsearch-timestamp-seconds "2026-12-08T10:00:05.0+0000") 1796724005))
+  (should (= (elasticsearch-timestamp-seconds "2026-12-08T11:00:05.0+0100") 1796724005))
+  (should (= (elasticsearch-timestamp-seconds "2026-12-08T10:00:05.463+0000") 1796724005.463)))
 
 (provide 'iit-perfdata)
 ;;; iit-perfdata.el ends here
