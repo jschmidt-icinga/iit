@@ -28,16 +28,22 @@
 
 (defconst victoriametrics-http-port 8428)
 
-(defun victoriametrics-service (&rest args)
+(cl-defun victoriametrics-service (&key tls args)
   "Return the spec of a VictoriaMetrics service for `iit-with-cluster'.
 It listens for Graphite on port 2003 and for OpenTSDB on port 4242.  The
-InfluxDB and OTLP endpoints are served on `victoriametrics-http-port'.  ARGS
-are additional command line arguments."
+InfluxDB and OTLP endpoints are served on `victoriametrics-http-port', with TLS
+if TLS is non-nil, using a certificate signed by the cluster's CA.  ARGS are
+additional command line arguments."
   `(victoriametrics :image ,victoriametrics-image
                     :args ("-graphiteListenAddr=:2003"
                            "-opentsdbListenAddr=:4242"
+                           ,@(when tls
+                               '("-tls"
+                                 "-tlsCertFile=/certs/victoriametrics.crt"
+                                 "-tlsKeyFile=/certs/victoriametrics.key"))
                            ,@args)
                     :ports (,victoriametrics-http-port)
+                    ,@(when tls `(:https (,victoriametrics-http-port) :certs "/certs"))
                     :ready (http ,victoriametrics-http-port "/health")))
 
 (defun victoriametrics--series-key (metric &optional masked-labels)
@@ -68,12 +74,12 @@ EXPORT has one JSON object per line and series, see
 (defun victoriametrics-samples (&optional masked-labels)
   "Return all samples VictoriaMetrics has received.
 See `victoriametrics-parse-export' for the format and MASKED-LABELS."
-  (let ((address (iit-service-address 'victoriametrics victoriametrics-http-port)))
+  (cl-flet ((url (path) (iit-service-url 'victoriametrics victoriametrics-http-port path)))
     ;; Make recently received samples visible to queries.
-    (iit-http-request-string 'GET (format "http://%s/internal/force_flush" address))
+    (iit-http-request-string 'GET (url "/internal/force_flush"))
     (victoriametrics-parse-export
-     (iit-http-request-string 'GET (format "http://%s/api/v1/export?match[]=%s" address
-                                           (url-hexify-string "{__name__=~\".+\"}")))
+     (iit-http-request-string 'GET (url (concat "/api/v1/export?match[]="
+                                                (url-hexify-string "{__name__=~\".+\"}"))))
      masked-labels)))
 
 (defun expect-perfdata-samples (expected timestamp &optional masked-labels)
@@ -111,24 +117,36 @@ present, but their values are written as * in EXPECTED, as they vary."
 
 (defconst elasticsearch-http-port 9200)
 
-(defun elasticsearch-service ()
+(defun elasticsearch-service (&optional tls)
   "Return the spec of a single-node Elasticsearch service for `iit-with-cluster'.
-Security is disabled, so it speaks plain HTTP without authentication, and the
-disk watermarks are ignored, so that indices can be allocated on a fuller disk."
+Without TLS, security is disabled, so it speaks plain HTTP.  With TLS, it serves
+HTTPS with a certificate signed by the cluster's CA.  This needs security, but
+anonymous users are superusers, so neither needs authentication.  The disk
+watermarks are ignored, so that indices can be allocated on a fuller disk."
   `(elasticsearch :image ,elasticsearch-image
                   :env ("discovery.type=single-node"
-                        "xpack.security.enabled=false"
                         "cluster.routing.allocation.disk.threshold_enabled=false"
-                        "ES_JAVA_OPTS=-Xms512m -Xmx512m")
+                        "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+                        ,@(if tls
+                              ;; Relative to the config directory, the only one Elasticsearch may
+                              ;; read them from.
+                              '("xpack.security.enabled=true"
+                                "xpack.security.authc.anonymous.roles=superuser"
+                                "xpack.security.http.ssl.enabled=true"
+                                "xpack.security.http.ssl.certificate=certs/elasticsearch.crt"
+                                "xpack.security.http.ssl.key=certs/elasticsearch.key")
+                            '("xpack.security.enabled=false")))
                   :ports (,elasticsearch-http-port)
+                  ,@(when tls
+                      `(:https (,elasticsearch-http-port)
+                        :certs "/usr/share/elasticsearch/config/certs"))
                   :ready (http ,elasticsearch-http-port
                                "/_cluster/health?wait_for_status=yellow&timeout=1s")))
 
 (defun elasticsearch-documents (index-pattern)
   "Return the sources of all documents in the indices matching INDEX-PATTERN.
 Each is an alist with the field names as symbols, in no particular order."
-  (let ((url (format "http://%s/%s" (iit-service-address 'elasticsearch elasticsearch-http-port)
-                     index-pattern)))
+  (let ((url (iit-service-url 'elasticsearch elasticsearch-http-port index-pattern)))
     ;; Make recently indexed documents visible to searches.
     (iit-http-request-string 'POST (concat url "/_refresh"))
     (mapcar (lambda (hit) (alist-get '_source hit))
@@ -140,6 +158,9 @@ It has the form 2017-09-11T10:56:21.463+0200."
   (float-time (encode-time (iso8601-parse timestamp t))))
 
 ;;;;; Check results
+
+(defconst perfdata-ca-file '(raw "DataDir + \"/certs/ca.crt\"")
+  "The CA certificate of a node, which also signed the certificates of services.")
 
 (defconst perfdata-objects-file
   '("conf.d/perfdata-objects.conf"
@@ -203,9 +224,9 @@ which makes activating all of them take a while."
 
 ;;;; Tests
 
-(ert-deftest perfdata-otlp-basic ()
-  "Test that OTLPMetricsWriter sends perfdata and thresholds of check results."
-  :tags '(:perfdata)
+(defun perfdata-otlp-test (tls)
+  "Test that OTLPMetricsWriter sends perfdata and thresholds of check results.
+With TLS, it connects with TLS and verifies the certificate of the backend."
   (let ((timestamp (truncate (float-time))))
     (iit-with-cluster ((master-1 :files (("conf.d/otlp.conf"
                                           (object OTLPMetricsWriter "otlp"
@@ -213,11 +234,15 @@ which makes activating all of them take a while."
                                                   (port ,victoriametrics-http-port)
                                                   (metrics_endpoint "/opentelemetry/v1/metrics")
                                                   (flush_interval 1)
-                                                  (enable_send_thresholds t)))
+                                                  (enable_send_thresholds t)
+                                                  ,@(when tls
+                                                      `((enable_tls t)
+                                                        (tls_ca_file ,perfdata-ca-file)))))
                                          ,perfdata-objects-file))
                        ;; VictoriaMetrics would add the scope name and version as labels as well.
                        :services (,(victoriametrics-service
-                                    "-opentelemetry.promoteScopeMetadata=false")))
+                                    :tls tls
+                                    :args '("-opentelemetry.promoteScopeMetadata=false"))))
       (iit-expect-log 'master-1 (regexp-quote "'otlp' resumed."))
       (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
       ;; VictoriaMetrics keeps the names of metrics and attributes, and adds the resource
@@ -246,6 +271,16 @@ which makes activating all of them take a while."
                    ("state_check.threshold" ((perfdata_label . "load") (threshold_type . "max")) 10)))
          timestamp
          masked)))))
+
+(ert-deftest perfdata-otlp-basic ()
+  "Test that OTLPMetricsWriter sends perfdata and thresholds of check results."
+  :tags '(:perfdata)
+  (perfdata-otlp-test nil))
+
+(ert-deftest perfdata-otlp-basic-tls ()
+  "Test that OTLPMetricsWriter sends perfdata and thresholds of check results with TLS."
+  :tags '(:perfdata)
+  (perfdata-otlp-test t))
 
 (ert-deftest perfdata-otlp-authority-during-activation ()
   "Test that a master doesn't resume HA writers before it has started them.
@@ -416,9 +451,15 @@ LABELS are the labels VictoriaMetrics adds to every series, as a string like
              ("latency" nil)
              ("execution_time" nil)))))
 
-(ert-deftest perfdata-influxdb-basic ()
-  "Test that InfluxdbWriter sends perfdata and metadata of check results."
-  :tags '(:perfdata)
+(defun perfdata-influxdb-tls-config (tls)
+  "Return the TLS attributes of an InfluxdbWriter or Influxdb2Writer if TLS."
+  (when tls
+    `((ssl_enable t)
+      (ssl_ca_cert ,perfdata-ca-file))))
+
+(defun perfdata-influxdb-test (tls)
+  "Test that InfluxdbWriter sends perfdata and metadata of check results.
+With TLS, it connects with TLS and verifies the certificate of the backend."
   (let ((timestamp (truncate (float-time))))
     (iit-with-cluster ((master-1 :files (("conf.d/influxdb.conf"
                                           (object InfluxdbWriter "influxdb"
@@ -427,17 +468,28 @@ LABELS are the labels VictoriaMetrics adds to every series, as a string like
                                                   (database "icinga2")
                                                   (flush_interval 1s)
                                                   (enable_send_thresholds t)
-                                                  (enable_send_metadata t)))
+                                                  (enable_send_metadata t)
+                                                  ,@(perfdata-influxdb-tls-config tls)))
                                          ,perfdata-objects-file))
-                       :services (,(victoriametrics-service)))
+                       :services (,(victoriametrics-service :tls tls)))
       (iit-expect-log 'master-1 (regexp-quote "'influxdb' resumed."))
       (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
       ;; VictoriaMetrics adds the database from the db query parameter as a label.
       (expect-perfdata-samples (influxdb-expected-samples "db=icinga2,") timestamp))))
 
-(ert-deftest perfdata-influxdb2-basic ()
-  "Test that Influxdb2Writer sends perfdata and metadata of check results."
+(ert-deftest perfdata-influxdb-basic ()
+  "Test that InfluxdbWriter sends perfdata and metadata of check results."
   :tags '(:perfdata)
+  (perfdata-influxdb-test nil))
+
+(ert-deftest perfdata-influxdb-basic-tls ()
+  "Test that InfluxdbWriter sends perfdata and metadata of check results with TLS."
+  :tags '(:perfdata)
+  (perfdata-influxdb-test t))
+
+(defun perfdata-influxdb2-test (tls)
+  "Test that Influxdb2Writer sends perfdata and metadata of check results.
+With TLS, it connects with TLS and verifies the certificate of the backend."
   (let ((timestamp (truncate (float-time))))
     (iit-with-cluster ((master-1 :files (("conf.d/influxdb2.conf"
                                           (object Influxdb2Writer "influxdb2"
@@ -449,17 +501,28 @@ LABELS are the labels VictoriaMetrics adds to every series, as a string like
                                                   (auth_token "token")
                                                   (flush_interval 1s)
                                                   (enable_send_thresholds t)
-                                                  (enable_send_metadata t)))
+                                                  (enable_send_metadata t)
+                                                  ,@(perfdata-influxdb-tls-config tls)))
                                          ,perfdata-objects-file))
-                       :services (,(victoriametrics-service)))
+                       :services (,(victoriametrics-service :tls tls)))
       (iit-expect-log 'master-1 (regexp-quote "'influxdb2' resumed."))
       (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
       ;; VictoriaMetrics ignores the org and bucket query parameters.
       (expect-perfdata-samples (influxdb-expected-samples "") timestamp))))
 
-(ert-deftest perfdata-elasticsearch-basic ()
-  "Test that ElasticsearchWriter sends check result and state change events."
+(ert-deftest perfdata-influxdb2-basic ()
+  "Test that Influxdb2Writer sends perfdata and metadata of check results."
   :tags '(:perfdata)
+  (perfdata-influxdb2-test nil))
+
+(ert-deftest perfdata-influxdb2-basic-tls ()
+  "Test that Influxdb2Writer sends perfdata and metadata of check results with TLS."
+  :tags '(:perfdata)
+  (perfdata-influxdb2-test t))
+
+(defun perfdata-elasticsearch-test (tls)
+  "Test that ElasticsearchWriter sends check result and state change events.
+With TLS, it connects with TLS and verifies the certificate of the backend."
   (let ((timestamp (truncate (float-time))))
     (iit-with-cluster ((master-1 :files (("conf.d/elasticsearch.conf"
                                           (object ElasticsearchWriter "elasticsearch"
@@ -467,9 +530,12 @@ LABELS are the labels VictoriaMetrics adds to every series, as a string like
                                                   (port ,elasticsearch-http-port)
                                                   (index "icinga2")
                                                   (flush_interval 1s)
-                                                  (enable_send_perfdata t)))
+                                                  (enable_send_perfdata t)
+                                                  ,@(when tls
+                                                      `((enable_tls t)
+                                                        (ca_path ,perfdata-ca-file)))))
                                          ,perfdata-objects-file))
-                       :services (,(elasticsearch-service)))
+                       :services (,(elasticsearch-service tls)))
       (iit-expect-log 'master-1 (regexp-quote "'elasticsearch' resumed."))
       (perfdata-process-check-result 'master-1 'Service "web.example.com!s1" timestamp)
       (cl-flet ((types (documents)
@@ -540,6 +606,16 @@ LABELS are the labels VictoriaMetrics adds to every series, as a string like
                               (mapcar (pcase-lambda (`(,field . ,value))
                                         (cons field (if (eq value 'timestamp) (float timestamp) value)))
                                       (cl-sort (copy-sequence expected) #'string< :key #'car))))))))))))
+
+(ert-deftest perfdata-elasticsearch-basic ()
+  "Test that ElasticsearchWriter sends check result and state change events."
+  :tags '(:perfdata)
+  (perfdata-elasticsearch-test nil))
+
+(ert-deftest perfdata-elasticsearch-basic-tls ()
+  "Test that ElasticsearchWriter sends check result and state change events with TLS."
+  :tags '(:perfdata)
+  (perfdata-elasticsearch-test t))
 
 ;;;; Self-tests
 

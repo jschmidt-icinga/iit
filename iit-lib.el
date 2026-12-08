@@ -33,7 +33,9 @@
 ;;
 ;; A cluster can also have services: containers from arbitrary images, such as the backends of
 ;; perfdata writers.  They share the network of the nodes, where they are reachable by name, and are
-;; started and ready before the nodes start.  See the :services option of `iit-with-cluster'.
+;; started and ready before the nodes start.  For TLS, they can get a certificate signed by the CA
+;; of the nodes, which the nodes have as /var/lib/icinga2/certs/ca.crt.  See the :services option of
+;; `iit-with-cluster'.
 
 ;;; Code:
 
@@ -361,9 +363,9 @@ See the commentary at the top of this file for why."
        :log-throttle log-throttle))))
 
 (cl-defstruct (iit-service (:constructor iit--make-service) (:copier nil))
-  name image args env ports ready)
+  name image args env ports https ready certs)
 
-(defconst iit--service-keys '(:image :args :env :ports :ready))
+(defconst iit--service-keys '(:image :args :env :ports :https :ready :certs))
 
 (defun iit--parse-service (spec)
   "Parse the service SPEC, (NAME . PLIST)."
@@ -382,7 +384,9 @@ See the commentary at the top of this file for why."
           (args (plist-get plist :args))
           (env (plist-get plist :env))
           (ports (plist-get plist :ports))
-          (ready (plist-get plist :ready)))
+          (https (plist-get plist :https))
+          (ready (plist-get plist :ready))
+          (certs (plist-get plist :certs)))
       (unless (stringp image)
         (error "Service %s needs an :image" name))
       (unless (and (listp args) (cl-every #'stringp args))
@@ -391,13 +395,18 @@ See the commentary at the top of this file for why."
         (error ":env of service %s must be a list of NAME=VALUE strings" name))
       (unless (and (listp ports) (cl-every #'natnump ports))
         (error ":ports of service %s must be a list of port numbers" name))
+      (unless (and (listp https) (cl-every (lambda (port) (memq port ports)) https))
+        (error ":https of service %s must be a list of ports in its :ports" name))
+      (unless (or (null certs) (and (stringp certs) (file-name-absolute-p certs)))
+        (error ":certs of service %s must be an absolute path" name))
       (pcase ready
         ((or 'nil (pred stringp)) nil)
         (`(http ,(and port (pred natnump)) ,(pred stringp))
          (unless (memq port ports)
            (error "Port %s in :ready of service %s isn't in its :ports" port name)))
         (_ (error ":ready of service %s must be a regexp or (http PORT PATH)" name)))
-      (iit--make-service :name name :image image :args args :env env :ports ports :ready ready))))
+      (iit--make-service :name name :image image :args args :env env :ports ports :https https
+                         :ready ready :certs certs))))
 
 (defun iit-parse-cluster-spec (spec)
   "Parse the cluster SPEC of `iit-with-cluster' into a `iit-cluster'."
@@ -841,6 +850,22 @@ PORT has to be one of the service's :ports."
     (car (split-string (iit-podman "port" (iit-service-container service) (format "%s/tcp" port))
                        "\n" t))))
 
+(defun iit-service-url (service port &optional path)
+  "Return the URL of PATH on PORT of SERVICE, as reachable from the host.
+The scheme is https if PORT is in the service's :https, http otherwise."
+  (let ((service (iit--service service)))
+    (format "%s://%s/%s"
+            (if (memq port (iit-service-https service)) "https" "http")
+            (iit-service-address service port)
+            (string-remove-prefix "/" (or path "")))))
+
+(defun iit-service-dir (service &optional path)
+  "Return the host directory of SERVICE, or PATH relative to it."
+  (let ((dir (file-name-as-directory
+              (expand-file-name (iit-service-name (iit--service service))
+                                (iit-cluster-dir iit-current-cluster)))))
+    (if path (expand-file-name path dir) dir)))
+
 (defun iit-service-logs (service)
   "Return the output of SERVICE's container so far."
   (pcase-let ((`(,_ ,out ,err) (iit--podman-run (list "logs" (iit-service-container service)))))
@@ -853,9 +878,8 @@ PORT has to be one of the service's :ports."
     ((and (pred stringp) regexp) (string-match-p regexp (iit-service-logs service)))
     (`(http ,port ,path)
      (eql 0 (call-process iit-curl-program nil nil nil
-                          "--silent" "--fail" "--max-time" "5" "--output" "/dev/null"
-                          (format "http://%s/%s" (iit-service-address service port)
-                                  (string-remove-prefix "/" path)))))))
+                          "--silent" "--fail" "--insecure" "--max-time" "5" "--output" "/dev/null"
+                          (iit-service-url service port path))))))
 
 (defun iit--wait-service-ready (service)
   "Wait until SERVICE is ready, failing the test if it stops or takes too long."
@@ -906,6 +930,8 @@ PORT has to be one of the service's :ports."
                 (mapcar (lambda (env) (list "--env" env)) (iit-service-env service))
                 (mapcar (lambda (port) (list "-p" (format "127.0.0.1::%s" port)))
                         (iit-service-ports service))
+                (when-let* ((certs (iit-service-certs service)))
+                  (list "-v" (concat (iit-service-dir service "certs") ":" certs ":z,ro")))
                 (iit-service-image service)
                 (iit-service-args service))))
 
@@ -925,9 +951,11 @@ PORT has to be one of the service's :ports."
           (write-region content nil file nil 'silent))))))
 
 (defun iit--generate-certificates (cluster)
-  "Create a CA and a certificate for each node of CLUSTER."
-  (let ((pki (expand-file-name "pki" (iit-cluster-dir cluster)))
-        (names (mapcar #'iit-node-name (iit-cluster-nodes cluster))))
+  "Create a CA and a certificate for each node and service with :certs of CLUSTER."
+  (let* ((pki (expand-file-name "pki" (iit-cluster-dir cluster)))
+         (services (cl-remove-if-not #'iit-service-certs (iit-cluster-services cluster)))
+         (names (append (mapcar #'iit-node-name (iit-cluster-nodes cluster))
+                        (mapcar #'iit-service-name services))))
     (message "Generating certificates")
     (make-directory (expand-file-name "ca" pki) t)
     (iit-podman "run" "--rm" "--label" iit-label (iit--user-args)
@@ -948,7 +976,18 @@ done"
         (make-directory certs t)
         (copy-file (expand-file-name (concat name ".crt") pki) certs t)
         (copy-file (expand-file-name (concat name ".key") pki) certs t)
-        (copy-file (expand-file-name "ca/ca.crt" pki) certs t)))))
+        (copy-file (expand-file-name "ca/ca.crt" pki) certs t)))
+    ;; Services may run as a user other than container root, which has to be able to read them.
+    (dolist (service services)
+      (let ((name (iit-service-name service))
+            (certs (file-name-as-directory (iit-service-dir service "certs"))))
+        (make-directory certs t)
+        (set-file-modes (iit-service-dir service) #o755)
+        (set-file-modes certs #o755)
+        (dolist (file (list (concat name ".crt") (concat name ".key") "ca/ca.crt"))
+          (let ((target (expand-file-name (file-name-nondirectory file) certs)))
+            (copy-file (expand-file-name file pki) target t)
+            (set-file-modes target #o644)))))))
 
 (defun iit--mount-args (node mount)
   "Return the podman arguments for MOUNT of NODE: (HOST CONTAINER [OPTIONS]).
@@ -1070,9 +1109,15 @@ A service spec is (NAME . OPTIONS) with these options:
   :env LIST        environment variables as \"NAME=VALUE\" strings
   :ports LIST      container ports to publish on the host, see
                    `iit-service-address'
+  :https LIST      ports of :ports that serve HTTPS rather than HTTP, see
+                   `iit-service-url'
   :ready CHECK     how to tell that the service has started: a regexp that
                    has to appear in its output, or (http PORT PATH) for a
-                   path that has to return a success status
+                   path that has to return a success status, over HTTPS
+                   without verifying the certificate if PORT is in :https
+  :certs DIR       mount a directory with a certificate NAME.crt and key
+                   NAME.key for the service's NAME, signed by the cluster's
+                   CA, and the CA's ca.crt read-only at DIR in the container
 
 Services are always started, before the nodes, and waited for until they are
 ready.  They can be stopped and started again with `iit-service-stop' and
@@ -1188,13 +1233,18 @@ apply Notification \"mail\" to Host {
                      :services ((db :image "docker.io/library/db:1"
                                     :args ("--port=1234")
                                     :env ("A=b")
-                                    :ports (1234 80)
-                                    :ready (http 80 "/health"))
+                                    :ports (1234 80 443)
+                                    :https (443)
+                                    :ready (http 80 "/health")
+                                    :certs "/certs")
                                 (sink :image "docker.io/library/sink:1" :ready "listening")))))
          (services (iit-cluster-services cluster)))
     (should (equal (mapcar #'iit-service-name services) '("db" "sink")))
     (should (equal (iit-service-args (car services)) '("--port=1234")))
-    (should (equal (iit-service-ports (car services)) '(1234 80)))
+    (should (equal (iit-service-ports (car services)) '(1234 80 443)))
+    (should (equal (iit-service-https (car services)) '(443)))
+    (should (equal (iit-service-certs (car services)) "/certs"))
+    (should (null (iit-service-certs (cadr services))))
     (should (equal (iit-service-ready (cadr services)) "listening")))
   (should (null (iit-cluster-services (iit-parse-cluster-spec '(master-1)))))
   (cl-flet ((parse (service) (iit-parse-cluster-spec `(master-1 :services (,service)))))
@@ -1205,6 +1255,8 @@ apply Notification \"mail\" to Host {
     (should-error (parse '(db :image "i" :ports ("80"))))
     (should-error (parse '(db :image "i" :ready (http 80 "/health"))))
     (should-error (parse '(db :image "i" :ready (tcp 80))))
+    (should-error (parse '(db :image "i" :ports (80) :https (443))))
+    (should-error (parse '(db :image "i" :certs "certs")))
     (should-error (parse '(master-1 :image "i")))))
 
 (ert-deftest iit-node-config-files ()
