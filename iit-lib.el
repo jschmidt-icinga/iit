@@ -661,6 +661,29 @@ Sets the log mark of each node to before the restart."
       (iit--forget-connections node)
       (iit-expect-log node iit-ready-regexp))))
 
+(defun iit-node-kill (&rest nodes)
+  "Kill NODES with SIGKILL, so that Icinga 2 can't shut down cleanly.
+Also works on nodes paused with `iit-node-pause'."
+  (let ((nodes (iit--nodes nodes)))
+    (iit--log-action "Killing" nodes)
+    (iit-podman "kill" "--signal" "KILL" (mapcar #'iit-node-container nodes))
+    (iit-podman "wait" (mapcar #'iit-node-container nodes))
+    (mapc #'iit--forget-connections nodes)))
+
+(defun iit-node-pause (&rest nodes)
+  "Stop all processes of NODES with SIGSTOP until `iit-node-kill'.
+The kernel keeps their TCP connections open and buffers what peers send, but
+Icinga 2 doesn't read it.  `podman pause' would be simpler, but needs a cgroup,
+which rootless containers don't always have.  Signalling the container doesn't
+work either, as it only reaches dumb-init, its init process.  So the signal is
+sent to -1 from inside the container, which reaches every process but init and
+the sender."
+  (let ((nodes (iit--nodes nodes)))
+    (iit--log-action "Pausing" nodes)
+    (dolist (node nodes)
+      (iit-podman "exec" (iit-node-container node) "bash" "-c" "kill -s STOP -- -1"))
+    (mapc #'iit--forget-connections nodes)))
+
 (defun iit-node-reload (&rest nodes)
   "Send SIGHUP to NODES to make Icinga 2 reload its config, without waiting.
 Sets the log mark of each node to before the reload.  The old worker keeps
