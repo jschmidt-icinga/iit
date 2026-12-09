@@ -797,5 +797,62 @@ it skipped all messages it had logged before."
                                                      'master-1))
                    "check result for master-1"))))
 
+(ert-deftest cluster-replay-log-lost-in-transit ()
+  "Test that messages a peer never processed are replayed after a reconnect.
+
+A node writes a message to its replay log for a peer only if the peer isn't
+connected.  Messages that it sent to a connected peer which then died before
+processing them were lost: the peer never acknowledged them, but they weren't
+in the replay log either.  The same happens when the old worker of a reloading
+node exits with messages it hasn't read yet."
+  :tags '(:cluster)
+  ;; master-1's log shows the messages it sends to master-2.
+  (iit-with-cluster ((master-1 :zone "master" :features (api)
+                               :files (,notice-main-log-file))
+                     (master-2 :zone "master"))
+    (let ((num-objects 20))
+      (cl-labels ((host-name (i)
+                    (format "test-host-%d" i))
+                  (last-host ()
+                    (host-name (1- num-objects))))
+        (iit-log-mark)
+        (dotimes (i num-objects)
+          (api-create-host (host-name i) 'master-1))
+        (iit-expect-log 'master-2 (regexp-quote
+                                   (format "Created and activated object '%s'" (last-host))))
+
+        ;; While master-2 is paused, its connection to master-1 stays up, so master-1 sends it the
+        ;; deletions.  They wait in master-2's socket buffer until master-2 is killed.
+        (iit-node-pause 'master-2)
+        (iit-log-mark 'master-1)
+        (dotimes (i num-objects)
+          (api-delete-host (host-name i) 'master-1))
+
+        ;; master-1 relays the deletions asynchronously, after the API requests have returned.  If
+        ;; this fails, master-1 didn't consider master-2 connected while relaying, so it wrote the
+        ;; deletions to its replay log, and the test isn't meaningful.
+        (iit-expect-log 'master-1 (regexp-quote
+                                   "Sending message 'config::DeleteObject' to 'master-2'")
+                        num-objects)
+        (iit-node-kill 'master-2)
+
+        (iit-log-mark 'master-1)
+        (iit-node-start 'master-2)
+        (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
+        (iit-expect-log 'master-2 (regexp-quote
+                                   "Finished syncing runtime objects to endpoint 'master-1'."))
+
+        ;; Cluster messages are processed in order, so once master-2 has a host created after the
+        ;; sync, it has processed the replay log as well.
+        (api-create-host "sync-marker" 'master-1)
+        (iit-expect-log 'master-2 (regexp-quote "Created and activated object 'sync-marker'"))
+
+        ;; The runtime objects master-1 syncs to master-2 don't delete anything, so the deletions
+        ;; can only have reached master-2 through the replay log.
+        (let ((dir (api-hosts-dir 'master-2)))
+          (dotimes (i num-objects)
+            (should-not (api-host-exists-p (host-name i) 'master-2))
+            (should-not (file-exists-p (expand-file-name (concat (host-name i) ".conf") dir)))))))))
+
 (provide 'iit-cluster)
 ;;; iit-cluster.el ends here
