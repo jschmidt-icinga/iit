@@ -84,27 +84,20 @@ jobs:
           restore-keys: ccache-
 
       - name: Show versions
-        env:
-          REPOSITORY: ${{ inputs.repository }}
         run: |
           emacs --version | head -n 1
           podman version
-          {
-            echo "### Icinga 2 under test"
-            echo
-            echo "\`$REPOSITORY\` at \`$(git -C icinga2 rev-parse HEAD)\`"
-            echo
-            echo "$(git -C icinga2 log -1 --format='%s')"
-          } >> "$GITHUB_STEP_SUMMARY"
+          git -C icinga2 log -1 --format='Icinga 2 at %H: %s'
 
       - name: Run tests
         id: tests
         working-directory: iit
         env:
-          EMACS_TEST_JUNIT_REPORT: '1'
           SELECTOR: ${{ inputs.selector }}
           UNITY_BUILD: ${{ inputs.unity-build && 'ON' || 'OFF' }}
-        run: ./iit.el --verbose --build-arg "ICINGA2_UNITY_BUILD=$UNITY_BUILD" ${SELECTOR:+"$SELECTOR"}
+        run: >-
+          ./iit.el --verbose --summary "$GITHUB_STEP_SUMMARY"
+          --build-arg "ICINGA2_UNITY_BUILD=$UNITY_BUILD" ${SELECTOR:+"$SELECTOR"}
 
       # The CMake build directory is a cache mount as well, but not worth keeping: the checkout
       # gives all sources a new modification time, so make recompiles everything anyway.
@@ -125,12 +118,3 @@ jobs:
         with:
           path: ${{ env.BUILDAH_CACHE }}
           key: ccache-${{ github.run_id }}
-
-      - name: Test report
-        if: ${{ !cancelled() }}
-        uses: mikepenz/action-junit-report@v5
-        with:
-          report_paths: iit/iit.xml
-          annotate_only: true
-          detailed_summary: true
-          include_passed: true

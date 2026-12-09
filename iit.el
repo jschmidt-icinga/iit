@@ -7,7 +7,7 @@
 ;; Command line interface for the Icinga 2 integration tests.
 ;;
 ;; Usage: ./iit.el [--source DIR] [--image NAME] [--build-arg ARG] [--skip-build] [--keep]
-;;                  [--verbose] [SELECTOR]
+;;                  [--verbose] [--summary FILE] [SELECTOR]
 ;;
 ;;   ./iit.el                                 build ../icinga2 and run all tests
 ;;   ./iit.el --source ~/icinga2 api-object   only tests matching a regexp
@@ -29,6 +29,7 @@
 (require 'iit-lib)
 (require 'iit-cluster)
 (require 'iit-perfdata)
+(require 'iit-summary)
 
 ;;;; Command line
 
@@ -42,18 +43,20 @@
   --skip-build   use the existing image instead of building it
   --keep         keep the containers of a failed test
   --verbose      log every podman command
+  --summary FILE append a Markdown summary of the results to FILE
   SELECTOR       ERT selector: a regexp matching test names, or a Lisp form
                  like (tag :self-test)"
   (let (selector)
     (while args
       (let ((arg (pop args)))
         (pcase arg
-          ((or "--source" "--image" "--build-arg")
+          ((or "--source" "--image" "--build-arg" "--summary")
            (let ((value (or (pop args) (error "%s needs an argument" arg))))
              (pcase arg
                ("--source" (setq iit-icinga2-source (expand-file-name value)))
                ("--image" (setq iit-image value))
-               ("--build-arg" (setq iit-build-args (append iit-build-args (list value)))))))
+               ("--build-arg" (setq iit-build-args (append iit-build-args (list value))))
+               ("--summary" (setq iit-summary-file (expand-file-name value))))))
           ("--skip-build" (setq iit-build-image nil))
           ("--keep" (setq iit-keep-on-failure t))
           ("--verbose" (setq iit-verbose t))
@@ -65,6 +68,15 @@
                               (car (read-from-string arg))
                             arg))))))
     (or selector t)))
+
+;; `ert-run-tests-batch-and-exit' exits right after the tests, so the summary is written from the
+;; results `ert-run-tests-batch' returns to it.
+(advice-add 'ert-run-tests-batch :filter-return
+            (lambda (stats)
+              (when iit-summary-file
+                (with-demoted-errors "Error writing the summary: %S"
+                  (iit-summary-write stats)))
+              stats))
 
 ;; With EMACS_TEST_JUNIT_REPORT set, ERT writes a JUnit report named after this file, iit.xml.
 (let ((ert-load-file-name load-file-name))
