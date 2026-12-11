@@ -36,6 +36,8 @@ jobs:
   cluster-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      IIT_IMAGE: localhost/iit/icinga2:latest
     steps:
       - name: Check out the tests
         uses: actions/checkout@v5
@@ -89,20 +91,36 @@ jobs:
           podman version
           git -C icinga2 log -1 --format='Icinga 2 at %H: %s'
 
+      # Build and pull all images before the tests, so that this doesn't count towards the duration of
+      # the first tests that use them.  The build arguments are the defaults of iit.el and the inputs.
+      - name: Build the Icinga 2 image
+        id: build
+        env:
+          UNITY_BUILD: ${{ inputs.unity-build && 'ON' || 'OFF' }}
+        run: >-
+          podman build -t "$IIT_IMAGE" -f icinga2/Containerfile
+          --build-arg ICINGA2_BUILD_TESTING=OFF --build-arg "ICINGA2_UNITY_BUILD=$UNITY_BUILD" icinga2
+
+      # The service images are named in the test files, so ask them which ones they are.
+      - name: Pull the service images
+        working-directory: iit
+        run: |
+          emacs -Q --batch -L . -l iit-perfdata \
+            --eval '(princ (format "%s\n%s\n" victoriametrics-image elasticsearch-image))' |
+            xargs -n 1 podman pull
+
       - name: Run tests
-        id: tests
         working-directory: iit
         env:
           SELECTOR: ${{ inputs.selector }}
-          UNITY_BUILD: ${{ inputs.unity-build && 'ON' || 'OFF' }}
         run: >-
-          ./iit.el --verbose --summary "$GITHUB_STEP_SUMMARY"
-          --build-arg "ICINGA2_UNITY_BUILD=$UNITY_BUILD" ${SELECTOR:+"$SELECTOR"}
+          ./iit.el --skip-build --image "$IIT_IMAGE" --verbose --summary "$GITHUB_STEP_SUMMARY"
+          ${SELECTOR:+"$SELECTOR"}
 
       # The CMake build directory is a cache mount as well, but not worth keeping: the checkout
       # gives all sources a new modification time, so make recompiles everything anyway.
       - name: Remove the CMake build directory from the cache
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
         run: |
           if [ ! -d "$BUILDAH_CACHE" ]; then
             echo "::warning::$BUILDAH_CACHE doesn't exist, the build didn't use the expected cache location"
@@ -113,7 +131,7 @@ jobs:
           du -sh "$BUILDAH_CACHE"
 
       - name: Save ccache
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ env.BUILDAH_CACHE }}
