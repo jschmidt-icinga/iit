@@ -5,9 +5,9 @@
 
 ;;; Commentary:
 
-;; Writes the results of a test run as Markdown, for the job summary of GitHub Actions: a table
-;; of all tests, followed by a section for each with its docstring and, if it didn't pass, the
-;; condition it signaled.  iit.el writes it with --summary FILE.
+;; Writes the results of a test run as Markdown, for the job summary of GitHub Actions: the test
+;; selector and a table of all tests, followed by a section for each with its docstring and, if it
+;; didn't pass, the condition it signaled.  iit.el writes it with --summary FILE.
 
 ;;; Code:
 
@@ -108,6 +108,7 @@ docstring and, if it didn't pass, the condition it signaled."
         (counts nil))
     (with-temp-buffer
       (insert "### Test results\n\n"
+              (format "Selector: `%S`\n\n" (ert--stats-selector stats))
               "| Test | Result | Duration | Description |\n"
               "|------|--------|---------:|-------------|\n")
       (dotimes (i (length tests))
