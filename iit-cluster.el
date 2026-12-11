@@ -221,7 +221,15 @@ update first."
 ;;;; Cluster tests
 
 (ert-deftest cluster-object-creation-consistent-delete ()
-  "Test if object creation through the API properly propagates through the cluster."
+  "Test that objects deleted while the other master is offline stay deleted.
+
+Objects created through the API are deleted on one master while the other one
+is down.  When the other master comes back, it still has the objects and syncs
+them back.  This used to recreate the deleted objects, leaving the cluster
+inconsistent (Icinga/icinga2#10022, fixed by Icinga/icinga2#10830).  Now the
+first master remembers the deletions, also across a restart, and ignores those
+updates.  Finally, the test checks that objects with the same names can still
+be created again and are synced to both masters."
   :tags '(:cluster)
   (iit-with-cluster ((master-1 :zone "master")
                        (master-2 :zone "master"))
