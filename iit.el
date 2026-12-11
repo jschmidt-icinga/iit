@@ -78,6 +78,5 @@
                   (iit-summary-write stats)))
               stats))
 
-;; With EMACS_TEST_JUNIT_REPORT set, ERT writes a JUnit report named after this file, iit.xml.
 (let ((ert-load-file-name load-file-name))
   (ert-run-tests-batch-and-exit (iit-parse-command-line command-line-args-left)))
