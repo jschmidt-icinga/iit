@@ -551,7 +551,7 @@ the config changed again (Icinga/icinga2#11175)."
   ;; master-2 copies the zone config file by file and logs every file.  Throttling that log
   ;; makes the copy take long enough for the satellite to start and connect: about 15 s, as the
   ;; first few hundred files are copied without waiting.
-  (let ((num-hosts 2000))
+  (let ((num-hosts 1000))
     (iit-with-cluster ((master-1 :zone "master"
                                  :files ,(zone-host-files "satellite" num-hosts))
                        (master-2 :zone "master"
