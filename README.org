@@ -1,0 +1,112 @@
+#+title: iit – Icinga 2 Integration Tests
+
+# SPDX-FileCopyrightText: 2026 Icinga GmbH <https://icinga.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+Integration tests that run against real Icinga 2 clusters in podman containers, written in Emacs Lisp with [[https://www.gnu.org/software/emacs/manual/html_node/ert/][ERT]].
+
+An image is built from an Icinga 2 source tree once per run.  Each test then describes the cluster it needs declaratively; the CA and node certificates, the configuration of every node, a podman network and one container per node are generated for it and removed again when the test is done.  Tests drive the cluster through the Icinga 2 API and by waiting for lines in the nodes' logs.
+
+* Requirements
+
+- Emacs (=emacs-nox= is enough)
+- Rootless podman.  Rootful podman is not supported.
+- =curl=, =bash= and =mkfifo= on the host
+- An Icinga 2 source tree with a =Containerfile=, by default in =../icinga2=
+
+The self-tests (tag =:self-test=) need neither podman nor Icinga 2.
+
+* Running the tests
+
+=iit.el= is an executable Emacs script:
+
+#+begin_src sh
+  ./iit.el                                   # build ../icinga2 and run all tests
+  ./iit.el --source ~/icinga2 api-object     # only tests whose names match a regexp
+  ./iit.el --skip-build '(tag :cluster)'     # reuse the last built image
+  ./iit.el '(tag :self-test)'                # tests that don't need podman
+#+end_src
+
+| Option                   | Description                                                      |
+|--------------------------+------------------------------------------------------------------|
+| =--source DIR=           | Icinga 2 source tree (default: =$ICINGA2_SOURCE= or =../icinga2=) |
+| =--image NAME=           | name of the image to build and use                               |
+| =--build-arg NAME=VALUE= | build argument for the image, can be given more than once        |
+| =--skip-build=           | use the existing image instead of building it                    |
+| =--keep=                 | keep the containers of a failed test                             |
+| =--verbose=              | log every podman command                                         |
+| =--summary FILE=         | append a Markdown summary of the results to =FILE=               |
+| =SELECTOR=               | which tests to run, see [[*Selecting tests][Selecting tests]] (default: all)     |
+
+The =iit-*.el= files are plain Emacs Lisp, so the tests can also be run without the script, with the settings in =iit-lib.el= at their defaults:
+
+#+begin_src sh
+  emacs -Q --batch -L . -l iit-cluster -l iit-perfdata -f ert-run-tests-batch-and-exit
+#+end_src
+
+Or interactively: load =iit-cluster.el= and =iit-perfdata.el= and use =M-x ert=.
+
+** Selecting tests
+
+The optional last argument of =iit.el= is an [[https://www.gnu.org/software/emacs/manual/html_node/ert/Test-Selectors.html][ERT test selector]].  An argument that starts with =(= or =:=, or is just =t=, is read as a Lisp form; anything else is taken as a regexp.  Only one selector can be given, so combine them with =and=, =or= and =not=.  Quote Lisp forms for the shell.
+
+| Selector                  | Selects                                                     |
+|---------------------------+-------------------------------------------------------------|
+| =REGEXP=                  | tests whose names match =REGEXP= (anywhere in the name)     |
+| =t=                       | all tests, the default                                      |
+| =(tag TAG)=               | tests tagged =TAG=, see [[*Test tags][Test tags]]                           |
+| =(member TEST...)=        | exactly the named tests                                     |
+| =(or SELECTOR...)=        | tests selected by any of the selectors                      |
+| =(and SELECTOR...)=       | tests selected by all of the selectors                      |
+| =(not SELECTOR)=          | all tests not selected by =SELECTOR=                        |
+| =(satisfies PREDICATE)=   | tests for which =PREDICATE= returns non-nil                 |
+
+Within a Lisp form, a string is a regexp as well.  Selectors such as =:failed= or =:new= refer to the results of earlier runs in the same Emacs, so they are only useful interactively with =M-x ert=.
+
+#+begin_src sh
+  ./iit.el cluster-replay-log                             # all tests whose names contain this
+  ./iit.el '^perfdata-.*-basic$'                          # anchored regexp
+  ./iit.el '(member cluster-replay-log-both-directions)'  # a single test by name
+  ./iit.el '(or "influxdb" "elasticsearch")'              # tests matching either regexp
+  ./iit.el '(and (tag :perfdata) (not "-tls$"))'          # perfdata tests without TLS
+  ./iit.el '(not (tag :self-test))'                       # only tests that need podman
+#+end_src
+
+** Test tags
+
+| Tag          | File              | What it covers                                     |
+|--------------+-------------------+----------------------------------------------------|
+| =:cluster=   | =iit-cluster.el=  | config sync, API objects, reloads, the replay log  |
+| =:perfdata=  | =iit-perfdata.el= | Graphite, OpenTSDB, InfluxDB (v1/v2), Elasticsearch and OTLP writers |
+| =:self-test= | all               | the test infrastructure itself, no podman needed   |
+
+* Writing tests
+
+A test sets up a cluster with =iit-with-cluster= and refers to its nodes by name:
+
+#+begin_src emacs-lisp
+  (ert-deftest cluster-example ()
+    "A host created on one master shows up on the other."
+    :tags '(:cluster)
+    (iit-with-cluster ((master-1 :zone "master")
+                       (master-2 :zone "master"))
+      (iit-log-mark)
+      (api-create-host "example" 'master-1)
+      (iit-expect-log 'master-2 (regexp-quote "Created and activated object 'example'"))
+      (should (api-host-exists-p "example" 'master-2))))
+#+end_src
+
+The spec is implicitly backquoted, so parts of it can be computed with =,= and =,@=.  Nodes can have a =:zone=, a =:parent= zone, =:features=, extra config =:files= written as s-expressions, extra =:mounts= and a =:log-throttle= that slows Icinga 2 down to widen race windows.  A cluster can have =:global-zones= and =:services=, containers from other images such as perfdata backends, optionally with certificates signed by the cluster's CA.  See the docstring of =iit-with-cluster= for all options and the commentary of =iit-lib.el= for how nodes are set up.
+
+Commonly used functions:
+
+- =iit-node-start=, =iit-node-stop=, =iit-node-restart=, =iit-node-reload=, =iit-node-kill=, =iit-node-pause= :: control nodes
+- =iit-log-mark=, =iit-expect-log=, =iit-node-log= :: wait for and inspect log lines written since the last mark
+- =iit-api-request= :: call the Icinga 2 API of a node
+- =iit-node-file= :: TRAMP name of a file inside a node's container
+- =iit-wait-until= :: wait for an arbitrary condition
+- =iit-config-render= :: render Icinga 2 config from s-expressions
+
+* License
+
+GPL-3.0-or-later, see [[file:LICENSES/GPL-3.0-or-later.txt]].
