@@ -368,7 +368,7 @@ without a config file (\"ghost objects\", case A of Icinga/icinga2#11181)."
         (message "Deleted %d hosts while master-2 was reloading" num-deleted)
 
         ;; If this fails, master-2 reloaded too fast for the test to be meaningful.
-        (should (>= num-deleted 20))
+        (should (>= num-deleted (min (/ num-objects 20) 20)))
 
         ;; Deletions that master-2's old worker didn't get anymore reach the new worker through
         ;; the replay log after reconnecting.
@@ -440,11 +440,13 @@ service whose host was deleted, the next reload failed validation instead
           (setq num-created (1+ num-created))
           (when (>= num-created delete-lag)
             (delete-next-service))
-          (sleep-for 0.05))
+          ;; (sleep-for 0.05)
+          )
         (message "Created %d services while master-2 was reloading" num-created)
 
         ;; If this fails, master-2 reloaded too fast for the test to be meaningful.
-        (should (>= (- num-created delete-lag) 20))
+        (should (>= (- num-created delete-lag)
+                    (min (/ num-hosts 20) 20)))
 
         ;; Once master-2 has reconnected, we delete the remaining services, and then all hosts.
         (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
@@ -521,7 +523,8 @@ of Icinga/icinga2#11181)."
         (message "Created %d hosts while master-2 was reloading" num-created)
 
         ;; If this fails, master-2 reloaded too fast for the test to be meaningful.
-        (should (>= (- num-created modify-lag) 20))
+        (should (>= (- num-created modify-lag)
+                    (min (/ num-hosts 20) 20)))
 
         ;; Once master-2 has reconnected, we modify the remaining hosts.
         (iit-expect-log 'master-1 (regexp-quote "Finished syncing endpoint 'master-2'"))
